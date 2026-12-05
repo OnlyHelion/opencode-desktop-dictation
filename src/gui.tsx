@@ -441,7 +441,9 @@ export default Plugin.define({
           return { label: "Transcribing…", icon: "pencil-line" };
         if (current?.kind !== "dictating") return undefined;
         const keys = recordKeys();
-        const hint = keys ? ` · ${settings().pushToTalk ? `Release ${keys}` : keys} to stop` : "";
+        const hint = keys
+          ? ` · ${settings().pushToTalk ? `Release ${keys}` : keys} or Enter to stop`
+          : " · Enter to stop";
         return {
           label: `Dictating ${formatElapsed(current.elapsed)}${hint}`,
           icon: current.heard ? "waveform" : "dash",
@@ -471,6 +473,26 @@ export default Plugin.define({
       if (recording) void toggle();
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      // While dictating - or while the final pass is still running - a plain Enter
+      // stops the session instead of sending: sending then would ship the raw draft
+      // and skip the cleanup pass that repairs the chunk seams. The capture phase
+      // keeps the host's own Enter handler off the composer. Shift+Enter stays a
+      // newline, and Enter during an IME composition commits the composition.
+      if (
+        event.key === "Enter" &&
+        !event.shiftKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        !event.isComposing
+      ) {
+        if (recording || busy) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (recording) void toggle();
+          return;
+        }
+      }
       if (!settings().pushToTalk) return;
       if (event.repeat || !ctx.keybinds.matches(recordCommand, event)) return;
       held = event;
