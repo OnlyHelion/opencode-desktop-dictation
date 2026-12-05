@@ -1,4 +1,4 @@
-import { For, Show, createSignal, type Accessor, type JSX } from "solid-js";
+import { For, Show, createEffect, createSignal, type Accessor, type JSX } from "solid-js";
 import type { Persisted, System, Ui } from "@opencode/plugin/gui";
 import {
   type BrowsedFolder,
@@ -7,7 +7,14 @@ import {
   folderBaseName,
   pickConfirmation,
 } from "./model-row.ts";
-import { DEFAULT_LANGUAGE, MODELS_URL, type Settings, isLanguage } from "./settings.ts";
+import {
+  DEFAULT_LANGUAGE,
+  DEFAULT_MODEL,
+  MODELS_URL,
+  type Settings,
+  isLanguage,
+  isModelSetting,
+} from "./settings.ts";
 import { formatSize, type ModelFile } from "./whisper.ts";
 
 type Props = {
@@ -106,7 +113,7 @@ function TextRow(props: {
 }
 
 // Presets for the Model dropdown, CPU-friendly sizes. Anything else arrives as a .bin
-// file picked with Browse…; a name outside both is a one-line addition here on request.
+// file picked with Browse…, or typed in under Custom… and downloaded on first use.
 const MODEL_PRESETS = [
   { value: "tiny.en", label: "tiny.en (75 MB)" },
   { value: "base.en", label: "base.en (141 MB)" },
@@ -114,6 +121,9 @@ const MODEL_PRESETS = [
   { value: "large-v3-turbo-q5_0", label: "large-v3-turbo-q5_0 (547 MB)" },
   { value: "medium.en", label: "medium.en (1.5 GB)" },
 ];
+// Not a valid whisper model name (isModel rejects the ellipsis), so it can never
+// collide with a real one. Picking it opens the typed-name field under the dropdown.
+const CUSTOM = "Custom…";
 
 // The chevron field with a checkmarked list (ui.Select) ships in newer Desktop runtimes than
 // the SDK types this repo compiles against (2.2.5 has no Select). The runtime ui object comes
@@ -126,12 +136,15 @@ type UiSelectProps = {
   placeholder?: string;
 };
 
-// The preset dropdown plus the transient folder panel. A saved value may be a preset
-// name or an absolute path to a .bin file (via Browse…); either shows in the control.
+// The preset dropdown, the Custom… row it can open, and the transient folder panel.
+// A saved value may be a preset name or an absolute path to a .bin file (via
+// Browse…); either shows in the control.
 //
 // The layout is variant C of prototype-model-row.html ("Aligned master-detail"): a
 // fixed-width control column with a top row (preset select + compact Browse…) and,
-// below it, the folder panel. The panel opens when Browse… confirms a folder and then
+// below it, the folder panel. Picking Custom… adds a second row - the typed name
+// under the dropdown, Apply under Browse… - which disappears again when a preset is
+// picked or a folder is confirmed. The panel opens when Browse… confirms a folder and then
 // stays: picking a file saves, toasts and moves the check inside the open panel, and
 // nothing else closes it - not clicks outside, not Escape. It goes away when the row
 // unmounts, i.e. when the settings menu is left.
@@ -155,11 +168,38 @@ function ModelRow(props: {
   // effect is indistinguishable from a click that never landed, which is what made
   // the old floating list look broken even when it worked.
   const [picked, setPicked] = createSignal<string | undefined>(undefined);
+  // Custom… mode: the typed-name field under the dropdown and Apply under Browse…
+  // appear while it is on. Picking a real preset or confirming a folder turns it off
+  // again, so the two ways of naming a model never stack.
+  const [custom, setCustom] = createSignal(false);
+  const [draft, setDraft] = createSignal(props.value);
+  // Names and picked paths are both valid here; the dialog only ever returns paths.
+  const valid = () => draft() !== "" && isModelSetting(draft());
+  // The field follows the saved value whenever that value changes: a pick, a
+  // preset or a save from another window. It deliberately reads nothing of the
+  // draft, so typing cannot re-trigger it and fight the user's keystrokes.
+  createEffect(() => {
+    setDraft(props.value);
+  });
+  const saveDraft = () => {
+    if (!valid()) return;
+    props.save(draft());
+    props.notify?.("Model changed", displayName(draft()));
+    // A typed name is no longer the file that was picked.
+    setPicked(undefined);
+  };
+  const editDraft = (next: string) => {
+    setDraft(next);
+    setPicked(undefined);
+  };
   const browse = async () => {
     const browsed = await props.browse?.();
     // Cancelling the folder dialog changes nothing: the panel, if open, stays as it was.
     if (browsed === undefined) return;
     // A confirmed folder opens the panel, or refreshes it when it was already open.
+    // It also closes the custom field: a folder pick is the other way of naming a
+    // model, and the two must not stack.
+    setCustom(false);
     setFolder(browsed);
   };
   // Save a picked model path at once and say so, so the control never keeps
@@ -174,6 +214,11 @@ function ModelRow(props: {
     props.notify?.("Model changed", displayName(file.path));
   };
   const pick = (next: string) => {
+    if (next === CUSTOM) {
+      setCustom(true);
+      return;
+    }
+    setCustom(false);
     props.save(next);
     props.notify?.("Model changed", displayName(next));
     setPicked(undefined);
@@ -188,8 +233,12 @@ function ModelRow(props: {
   // preset is selected.
   const options = () =>
     savedIsPreset()
-      ? [...MODEL_PRESETS]
-      : [...MODEL_PRESETS, { value: props.value, label: clipLabel(displayName(props.value)) }];
+      ? [...MODEL_PRESETS, { value: CUSTOM, label: CUSTOM }]
+      : [
+          ...MODEL_PRESETS,
+          { value: props.value, label: clipLabel(displayName(props.value)) },
+          { value: CUSTOM, label: CUSTOM },
+        ];
   const Select = (props.ui as Ui & { Select?: (select: UiSelectProps) => JSX.Element }).Select as
     | ((select: UiSelectProps) => JSX.Element)
     | undefined;
@@ -207,31 +256,51 @@ function ModelRow(props: {
           gap: "10px",
         }}
       >
-        {/* The top control row: the preset select, then the compact Browse… button. */}
-        <div class="flex items-center" style={{ gap: "6px" }}>
+        {/* Two aligned columns: the select with its Custom… field under it on the
+            left, the Browse… button with Apply under it on the right. The field row
+            exists only while Custom… is picked; choosing a preset or confirming a
+            folder removes it, so the two ways of naming a model never stack. The
+            right column is auto-sized by the wider of the two buttons and both sit
+            right-aligned in it, so Apply lands directly under Browse…. */}
+        <div
+          style={{
+            display: "grid",
+            "grid-template-columns": "minmax(0, 1fr) auto",
+            "align-items": "center",
+            gap: "6px",
+          }}
+        >
           {/* The host's Select sizes itself to its label (settings CSS:
               select-v2-root { width: fit-content }), so stretching it was the wrong
               lever and the chevron kept sliding with the saved value's length.
               Right-anchoring instead locks the chevron: the wrapper is a
-              right-aligned flex row, so the Select's right edge - and with it the
+              right-aligned flex box, so the Select's right edge - and with it the
               chevron - sits at the same spot next to Browse… in every state, and a
               longer model name grows the control leftward. */}
-          <div class="min-w-0 flex-1 flex justify-end">
+          <div class="min-w-0 flex justify-end">
             <Show
               when={Select !== undefined}
               fallback={
                 <props.ui.Menu
                   trigger="button"
-                  label={clipLabel(displayName(props.value))}
-                  items={MODEL_PRESETS.map((preset) => ({
-                    label: preset.label,
-                    onSelect: () => pick(preset.value),
-                  }))}
+                  label={custom() ? CUSTOM : clipLabel(displayName(props.value))}
+                  items={[
+                    ...MODEL_PRESETS.map((preset) => ({
+                      label: preset.label,
+                      onSelect: () => pick(preset.value),
+                    })),
+                    { label: CUSTOM, onSelect: () => pick(CUSTOM) },
+                  ]}
                 />
               }
             >
               {Select !== undefined ? (
-                <Select label="Model" options={options()} value={props.value} onChange={pick} />
+                <Select
+                  label="Model"
+                  options={options()}
+                  value={custom() ? CUSTOM : props.value}
+                  onChange={pick}
+                />
               ) : (
                 <span />
               )}
@@ -241,11 +310,30 @@ function ModelRow(props: {
               the panel is open re-runs the folder dialog: a confirmed folder
               refreshes the panel in place, a cancelled one leaves it as it was. */}
           <Show when={props.browse !== undefined}>
-            <span class="flex shrink-0">
+            <span class="flex justify-end">
               <props.ui.Button variant="neutral" onClick={() => void browse()}>
                 Browse…
               </props.ui.Button>
             </span>
+          </Show>
+          {/* The Custom… row: the typed name under the dropdown, Apply under Browse….
+              The host's field fills its parent, which is what keeps it inside the
+              left column instead of pushing the button out of the grid. Enter in the
+              field applies, so Apply is a convenience, not a gate. */}
+          <Show when={custom()}>
+            <div class="min-w-0">
+              <props.ui.TextInput
+                label="Model name"
+                value={draft()}
+                placeholder={DEFAULT_MODEL}
+                onInput={editDraft}
+                onSubmit={saveDraft}
+                invalid={!valid()}
+              />
+            </div>
+            <props.ui.Button variant="neutral" disabled={!valid()} onClick={saveDraft}>
+              Apply
+            </props.ui.Button>
           </Show>
         </div>
         {/* The folder panel. Every file is a full-width row - name left, size right -
@@ -450,7 +538,8 @@ export function SettingsView(props: Props) {
             >
               Hugging Face
             </a>{" "}
-            - or a .bin file picked with Browse…. small.en is the speed/accuracy sweet spot on CPU.
+            - Custom… for any other model, or a .bin file picked with Browse…. small.en is the
+            speed/accuracy sweet spot on CPU.
           </>
         }
       />
