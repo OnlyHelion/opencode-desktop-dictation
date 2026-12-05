@@ -33,9 +33,11 @@ import {
   downloadRuntime,
   findModel,
   findWhisper,
+  listModelFiles,
   modelSize,
   transcribe,
   whisperThreads,
+  type ModelFile,
 } from "./whisper.ts";
 import { MAX_SECONDS } from "./wav.ts";
 
@@ -111,6 +113,13 @@ const TranscribeInput = Schema.Struct({
   language: Schema.String,
 });
 
+// One .bin file in a browsed folder, as listModelFiles() reports it.
+const ModelFileInfo = Schema.Struct({
+  path: Schema.String,
+  name: Schema.String,
+  size: Schema.Number,
+});
+
 const DictationIpc = Ipc.define({
   id: "opencode-dictation.whisper",
   methods: {
@@ -127,6 +136,9 @@ const DictationIpc = Ipc.define({
     },
     download: { input: Schema.String },
     downloadRuntime: { output: Schema.String },
+    // Browse… picks a folder, not a file: the native dialog refuses files over
+    // 20 MB, so the main process lists the folder's .bin models instead.
+    listModels: { input: Schema.String, output: Schema.Array(ModelFileInfo) },
     transcribe: { input: TranscribeInput, output: Schema.String },
     // Live dictation: one overlapping chunk at a time, same shape as transcribe.
     transcribeChunk: { input: TranscribeInput, output: Schema.String },
@@ -482,32 +494,46 @@ export default Plugin.define({
       window.removeEventListener("blur", onBlur);
     });
 
-    // The native open dialog behind the Model row's Browse button, returning
-    // the picked path (undefined when the user cancels). Hidden on web, where
-    // ctx.desktop does not exist. pick() rejects when the dialog cannot open:
-    // toast it like the other failures instead of rejecting into the click.
+    // The Browse button behind the Model row. Desktop's native file dialog
+    // refuses selections over 20 MB (its attachment limit), which every whisper
+    // model exceeds, so Browse picks a FOLDER and the main process lists the
+    // .bin files inside it for a second pick in the settings row. Cancelled
+    // folders resolve to undefined; a failed listing toasts and resolves to [].
+    // Hidden on web, where ctx.desktop does not exist.
     const browse = (() => {
       // Captured in a local: ctx.desktop's narrowing does not survive the closure.
       const desktop = ctx.desktop;
       if (!desktop) return undefined;
-      return async (): Promise<string | undefined> => {
+      return async (): Promise<readonly ModelFile[] | undefined> => {
+        let folder: string | undefined;
         try {
-          const [file] = await desktop.pick({
-            extensions: ["bin"],
-            title: "Choose a whisper model file",
+          [folder] = await desktop.pick({
+            directory: true,
+            title: "Choose the folder with your whisper models",
           });
-          return file;
         } catch (err) {
           // Desktop wraps handler failures in a generic message and hides the real
           // defect on err.cause; renderer console lines land in the app's
-          // renderer.log, so dump the whole error there before guiding the user.
-          console.error("[dictation] model picker failed", dumpError(err));
+          // renderer.log, so dump the whole chain there before guiding the user.
+          console.error("[dictation] folder picker failed", dumpError(err));
           notify({
-            title: "Could not pick a model file",
+            title: "Could not pick a model folder",
             description: `${err instanceof Error ? err.message : String(err)}. You can type the model file path in the field instead.`,
             variant: "error",
           });
           return undefined;
+        }
+        if (folder === undefined) return undefined;
+        try {
+          return await whisper.listModels(folder);
+        } catch (err) {
+          console.error("[dictation] model folder listing failed", dumpError(err));
+          notify({
+            title: "Could not list the folder",
+            description: err instanceof Error ? err.message : String(err),
+            variant: "error",
+          });
+          return [];
         }
       };
     })();
@@ -635,6 +661,8 @@ export default Plugin.define({
         log("info", `Installed the whisper.cpp runtime at ${binary}`);
         return binary;
       },
+
+      listModels: async (dir) => listModelFiles(dir),
 
       download: async (name) => {
         const model = resolveModel(name);

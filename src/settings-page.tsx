@@ -8,16 +8,17 @@ import {
   isLanguage,
   isModelSetting,
 } from "./settings.ts";
+import { formatSize, type ModelFile } from "./whisper.ts";
 
 type Props = {
   ui: Ui;
   system: System;
   settings: Persisted<Settings, Settings>;
   keys: Accessor<readonly string[]>;
-  // The native open dialog for the Model row's Browse button. Returns the
-  // picked absolute path, or undefined when the user cancels. Undefined on
+  // The Model row's Browse button: resolves to the .bin files in the folder the
+  // user picked, or undefined when the folder dialog was cancelled. Undefined on
   // web (no ctx.desktop), where the Browse button is hidden.
-  browse?: () => Promise<string | undefined>;
+  browse?: () => Promise<readonly ModelFile[] | undefined>;
 };
 
 // The markup of the host's settings screens, whose stylesheet gives the page its look. Desktop 2.2.5 has no
@@ -123,7 +124,10 @@ function ModelRow(props: {
   value: string;
   save: (value: string) => void;
   description: JSX.Element;
-  browse?: () => Promise<string | undefined>;
+  // Browse… resolves to the .bin files in the folder the user picked, or
+  // undefined when the folder dialog was cancelled. The host's file dialog
+  // cannot return them directly: it refuses selections over 20 MB.
+  browse?: () => Promise<readonly ModelFile[] | undefined>;
 }) {
   const [custom, setCustom] = createSignal(
     !MODEL_PRESETS.some((preset) => preset.value === props.value),
@@ -134,13 +138,19 @@ function ModelRow(props: {
   const saveDraft = () => {
     if (valid()) props.save(draft());
   };
-  // Save the picked path at once and show it in the field, so the control never
-  // keeps pointing at the old value while the dialog result sits unsaved.
+  const [folderFiles, setFolderFiles] = createSignal<readonly ModelFile[]>([]);
+  const [folderNote, setFolderNote] = createSignal<string | undefined>(undefined);
+  // Save a picked model path at once and show it in the field, so the control
+  // never keeps pointing at the old value while the pick sits unsaved.
   const browse = async () => {
-    const picked = await props.browse?.();
-    if (picked === undefined) return;
-    setDraft(picked);
-    props.save(picked);
+    const files = await props.browse?.();
+    if (files === undefined) return;
+    setFolderFiles(files);
+    setFolderNote(files.length === 0 ? "No .bin files in that folder." : undefined);
+  };
+  const pickFile = (path: string) => {
+    setDraft(path);
+    props.save(path);
   };
   const pick = (next: string) => {
     if (next === CUSTOM) {
@@ -218,6 +228,44 @@ function ModelRow(props: {
               </props.ui.Button>
             </Show>
           </div>
+          {/* The .bin files of the last browsed folder: the host's file dialog
+              refuses them by size, so the pick happens here instead. */}
+          <Show when={folderFiles().length > 0}>
+            <Show
+              when={Select !== undefined}
+              fallback={
+                <props.ui.Menu
+                  trigger="button"
+                  label="Model file"
+                  items={folderFiles().map((file) => ({
+                    label: `${file.name} (${formatSize(file.size)})`,
+                    onSelect: () => pickFile(file.path),
+                  }))}
+                />
+              }
+            >
+              {Select !== undefined ? (
+                <Select
+                  label="Model file"
+                  options={folderFiles().map((file) => ({
+                    value: file.path,
+                    label: `${file.name} (${formatSize(file.size)})`,
+                  }))}
+                  value={
+                    folderFiles().some((file) => file.path === props.value)
+                      ? props.value
+                      : undefined
+                  }
+                  onChange={pickFile}
+                />
+              ) : (
+                <span />
+              )}
+            </Show>
+          </Show>
+          <Show when={folderNote() !== undefined}>
+            <span class="text-11-regular text-v2-text-text-muted">{folderNote()}</span>
+          </Show>
         </Show>
       </div>
     </Row>
