@@ -31,14 +31,18 @@ const RUNTIME_RELEASE = "b5907";
 const RUNTIME_RELEASE_URL = `https://api.github.com/repos/ggml-org/whisper.cpp/releases/tags/${RUNTIME_RELEASE}`;
 const MAX_RUNTIME_BYTES = 100e6;
 
-const IS_WINDOWS = process.platform === "win32";
+// The window sandbox evaluates this bundle without the `process` global (node: modules are
+// available, process is not), so every process access goes through this guarded reference.
+// The values that matter are only read in the main process, where `process` exists.
+const proc: NodeJS.Process | undefined = typeof process === "undefined" ? undefined : process;
+const IS_WINDOWS = proc?.platform === "win32";
 const WHISPER_BIN = IS_WINDOWS ? "whisper-cli.exe" : "whisper-cli";
 const RUNTIME_ASSET =
-  process.arch === "arm64" ? "whisper-bin-win-cpu-arm64.zip" : "whisper-bin-x64.zip";
+  proc?.arch === "arm64" ? "whisper-bin-win-cpu-arm64.zip" : "whisper-bin-x64.zip";
 // Where downloadRuntime() extracts the build on Windows. macOS keeps using Homebrew's whisper-cli.
 const RUNTIME_DIR = IS_WINDOWS
   ? path.join(
-      process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local"),
+      proc?.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local"),
       "opencode-dictation",
       "bin",
     )
@@ -79,7 +83,7 @@ export function findWhisper(): string | undefined {
   const dirs = [
     ...(IS_WINDOWS ? [RUNTIME_DIR] : []),
     ...BINARY_DIRS,
-    ...(process.env.PATH ?? "").split(path.delimiter),
+    ...(proc?.env.PATH ?? "").split(path.delimiter),
   ].filter((dir) => path.isAbsolute(dir));
   for (const dir of dirs) {
     const file = dir === RUNTIME_DIR ? findWhisperIn(dir) : path.join(dir, WHISPER_BIN);
@@ -209,7 +213,7 @@ export async function downloadRuntime(): Promise<string> {
       zip,
       { sha256: asset.sha256, size: asset.size },
     );
-    const tar = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe");
+    const tar = path.join(proc?.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe");
     let extracted;
     try {
       extracted = await run(tar, ["-xf", zip, "-C", RUNTIME_DIR]);
