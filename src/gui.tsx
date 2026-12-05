@@ -2,6 +2,7 @@ import { Schema } from "effect";
 import { createSignal, onCleanup } from "solid-js";
 import {
   Command,
+  type Composer,
   ComposerPill,
   type ComposerPillView,
   Ipc,
@@ -11,7 +12,8 @@ import {
   type ToastHandle,
   type ToastOptions,
 } from "@opencode/plugin/gui";
-import { type Recording, record } from "./recorder.ts";
+import { dedupeChunk } from "./chunks.ts";
+import { type Chunk, type Recording, record } from "./recorder.ts";
 import { SettingsView } from "./settings-page.tsx";
 import { DEFAULT_SETTINGS, Settings, resolveLanguage, resolveModel } from "./settings.ts";
 import {
@@ -29,6 +31,9 @@ const SOUND_LEVEL = 0.01;
 // How long the pill shows sound after the last sound.
 const HEARD_MS = 1000;
 const METER_MS = 100;
+// How often the live-dictation tick looks for the next chunk. The recorder
+// only hands out a chunk every HOP_MS (2 s), so this polls.
+const LIVE_MS = 500;
 const MODIFIERS = {
   Meta: "metaKey",
   Control: "ctrlKey",
@@ -46,6 +51,34 @@ type Status =
   | { kind: "transcribing" }
   | { kind: "downloading"; what: string };
 
+// One live-dictation session per recording. The composer text at start is the
+// baseline; chunk transcripts compose into the draft; the composer shows
+// baseline + draft until the final pass replaces it.
+interface LiveSession {
+  recording: Recording;
+  // The composer captured when dictation started: every live write, and the
+  // final replacement, go to this one.
+  composer: Composer;
+  baseline: string;
+  draft: string;
+  // True while a chunk transcription is in flight. The tick skips while busy,
+  // so chunk() is not called and no hop is consumed; the next call covers a
+  // wider window and dedupeChunk repairs the seam.
+  busy: boolean;
+  // Set by endLive() so an in-flight chunk never writes after finish()/cancel().
+  done: boolean;
+  // Chunk errors toast at most once per recording.
+  toasted: boolean;
+}
+
+// Same shape for the final pass and each live chunk: a WAV plus the model and
+// language to transcribe it with.
+const TranscribeInput = Schema.Struct({
+  wav: Schema.Uint8Array,
+  model: Schema.String,
+  language: Schema.String,
+});
+
 const DictationIpc = Ipc.define({
   id: "opencode-dictation.whisper",
   methods: {
@@ -62,14 +95,9 @@ const DictationIpc = Ipc.define({
     },
     download: { input: Schema.String },
     downloadRuntime: { output: Schema.String },
-    transcribe: {
-      input: Schema.Struct({
-        wav: Schema.Uint8Array,
-        model: Schema.String,
-        language: Schema.String,
-      }),
-      output: Schema.String,
-    },
+    transcribe: { input: TranscribeInput, output: Schema.String },
+    // Live dictation: one overlapping chunk at a time, same shape as transcribe.
+    transcribeChunk: { input: TranscribeInput, output: Schema.String },
   },
 });
 
@@ -90,6 +118,8 @@ export default Plugin.define({
     let busy = false;
     let toast: ToastHandle | undefined;
     let meter: ReturnType<typeof setInterval> | undefined;
+    let live: LiveSession | undefined;
+    let liveTimer: ReturnType<typeof setInterval> | undefined;
     const [status, setStatus] = createSignal<Status>();
 
     const notify = (options: ToastOptions) => {
@@ -121,12 +151,63 @@ export default Plugin.define({
       setStatus(undefined);
     };
 
+    // Stop the chunk timer and mark the session done, so an in-flight chunk
+    // transcription never writes to the composer afterwards. Returns the
+    // session for the final pass; undefined when not live-dictating.
+    const endLive = (): LiveSession | undefined => {
+      clearInterval(liveTimer);
+      liveTimer = undefined;
+      const session = live;
+      live = undefined;
+      if (session) session.done = true;
+      return session;
+    };
+
     const discard = () => {
       recording?.cancel();
+      // Drop queued/in-flight live work and every composer write with it.
+      endLive();
       endRecording();
     };
 
     onCleanup(discard);
+
+    // One live-dictation tick: take the next chunk when the queue is idle.
+    // While a chunk is in flight the tick skips entirely - chunk() is not
+    // called, so the hop is not consumed and the next call covers a wider
+    // window (dedupeChunk repairs the seam).
+    const liveTick = (session: LiveSession) => {
+      if (session.done || session.busy) return;
+      const chunk = session.recording.chunk();
+      if (!chunk) return;
+      session.busy = true;
+      void runChunk(session, chunk);
+    };
+
+    // Transcribe one chunk in the background and fold it into the draft.
+    // Errors: toast at most once per recording, then keep going - a failed
+    // chunk only costs its own words; the final pass still repairs the rest.
+    const runChunk = async (session: LiveSession, chunk: Chunk) => {
+      try {
+        const { model, language } = settings();
+        const text = await whisper.transcribeChunk({ wav: chunk.wav, model, language });
+        // finish()/discard() may have landed while this chunk was in flight.
+        if (session.done || !text) return;
+        const added = dedupeChunk(session.draft, text);
+        if (added === "") return;
+        session.draft = session.draft === "" ? added : `${session.draft} ${added}`;
+        // v1 limitation: setText overwrites any edits the user makes in the
+        // composer mid-dictation. The final pass replaces the whole draft once.
+        session.composer.setText(session.baseline + session.draft);
+      } catch (err) {
+        if (!session.toasted) {
+          session.toasted = true;
+          notify({ title: err instanceof Error ? err.message : String(err), variant: "error" });
+        }
+      } finally {
+        session.busy = false;
+      }
+    };
 
     const recordKeys = () => ctx.keybinds.keybind(recordCommand).join("");
 
@@ -199,9 +280,27 @@ export default Plugin.define({
       }
       toast?.dismiss();
       startMeter(recording);
+      // Live dictation is opt-in and only starts with this recording. With
+      // the toggle off nothing below runs and behavior is exactly as before.
+      if (settings().liveDictation) {
+        const session: LiveSession = {
+          recording,
+          composer,
+          baseline: composer.text(),
+          draft: "",
+          busy: false,
+          done: false,
+          toasted: false,
+        };
+        live = session;
+        liveTimer = setInterval(() => liveTick(session), LIVE_MS);
+      }
     };
 
     const finish = async (current: Recording) => {
+      // End live dictation first: the chunk timer stops and any in-flight
+      // chunk is forbidden to write to the composer (session.done).
+      const liveSession = endLive();
       endRecording();
       setStatus({ kind: "transcribing" });
       let text: string;
@@ -212,6 +311,9 @@ export default Plugin.define({
         setStatus(undefined);
       }
       if (!text) {
+        // The final pass heard nothing: in live mode the draft is already in
+        // the composer, so keep it instead of claiming no speech.
+        if (liveSession?.draft) return;
         notify({ title: "No speech detected" });
         return;
       }
@@ -234,8 +336,16 @@ export default Plugin.define({
         await client.session.prompt({ sessionID: session.id, text });
         return;
       }
-      composer.insert(text);
-      composer.focus();
+      if (liveSession) {
+        // Replace the live draft with the final transcript instead of
+        // appending: the final pass repairs the chunk seams. The write goes to
+        // the composer the draft went to, captured when dictation started.
+        liveSession.composer.setText(liveSession.baseline + text);
+        liveSession.composer.focus();
+      } else {
+        composer.insert(text);
+        composer.focus();
+      }
     };
 
     const toggle = async (hold = false) => {
@@ -365,6 +475,27 @@ export default Plugin.define({
       ctx.log.write(level, `[dictation] ${message}`);
     let downloading: Promise<void> | undefined;
 
+    // Both the final pass and each live chunk run whisper-cli the same way;
+    // `what` only labels the debug log line.
+    const runTranscribe = async (
+      wav: Uint8Array,
+      model: string,
+      language: string,
+      what: string,
+    ) => {
+      const modelFile = findModel(resolveModel(model));
+      const binary = findWhisper();
+      if (!modelFile || !binary) throw new Error("Speech model or whisper-cli missing");
+      const started = Date.now();
+      const text = await transcribe(wav, {
+        binary,
+        model: modelFile,
+        language: resolveLanguage(language),
+      });
+      log("debug", `Transcribed ${what}: ${wav.length} bytes in ${Date.now() - started} ms`);
+      return text;
+    };
+
     ctx.provide(DictationIpc, {
       check: async (name) => {
         try {
@@ -404,19 +535,10 @@ export default Plugin.define({
         await downloading;
       },
 
-      transcribe: async ({ wav, model, language }) => {
-        const modelFile = findModel(resolveModel(model));
-        const binary = findWhisper();
-        if (!modelFile || !binary) throw new Error("Speech model or whisper-cli missing");
-        const started = Date.now();
-        const text = await transcribe(wav, {
-          binary,
-          model: modelFile,
-          language: resolveLanguage(language),
-        });
-        log("debug", `Transcribed ${wav.length} bytes in ${Date.now() - started} ms`);
-        return text;
-      },
+      transcribe: async ({ wav, model, language }) => runTranscribe(wav, model, language, "final"),
+
+      transcribeChunk: async ({ wav, model, language }) =>
+        runTranscribe(wav, model, language, "chunk"),
     });
   },
 });
