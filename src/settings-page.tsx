@@ -1,6 +1,12 @@
 import { For, Show, createSignal, type Accessor, type JSX } from "solid-js";
 import type { Persisted, System, Ui } from "@opencode/plugin/gui";
-import { type BrowsedFolder, displayName, folderBaseName, pickConfirmation } from "./model-row.ts";
+import {
+  type BrowsedFolder,
+  clipLabel,
+  displayName,
+  folderBaseName,
+  pickConfirmation,
+} from "./model-row.ts";
 import { DEFAULT_LANGUAGE, MODELS_URL, type Settings, isLanguage } from "./settings.ts";
 import { formatSize, type ModelFile } from "./whisper.ts";
 
@@ -183,7 +189,7 @@ function ModelRow(props: {
   const options = () =>
     savedIsPreset()
       ? [...MODEL_PRESETS]
-      : [...MODEL_PRESETS, { value: props.value, label: displayName(props.value) }];
+      : [...MODEL_PRESETS, { value: props.value, label: clipLabel(displayName(props.value)) }];
   const Select = (props.ui as Ui & { Select?: (select: UiSelectProps) => JSX.Element }).Select as
     | ((select: UiSelectProps) => JSX.Element)
     | undefined;
@@ -216,7 +222,7 @@ function ModelRow(props: {
               fallback={
                 <props.ui.Menu
                   trigger="button"
-                  label={displayName(props.value)}
+                  label={clipLabel(displayName(props.value))}
                   items={MODEL_PRESETS.map((preset) => ({
                     label: preset.label,
                     onSelect: () => pick(preset.value),
