@@ -2,6 +2,7 @@ import { For, Show, createEffect, createSignal, type Accessor, type JSX } from "
 import type { Persisted, System, Ui } from "@opencode/plugin/gui";
 import {
   type BrowsedFolder,
+  displayName,
   folderBaseName,
   modelFileLabel,
   pickConfirmation,
@@ -25,6 +26,9 @@ type Props = {
   // .bin files in it, or undefined when the folder dialog was cancelled. Undefined on
   // web (no ctx.desktop), where the Browse button is hidden.
   browse?: () => Promise<BrowsedFolder | undefined>;
+  // The host's toast, so every model save says so on screen: clicking Apply with no
+  // feedback left the user unable to tell a saved change from a dead click.
+  notify?: (title: string, description?: string) => void;
 };
 
 // The markup of the host's settings screens, whose stylesheet gives the page its look. Desktop 2.2.5 has no
@@ -134,6 +138,7 @@ function ModelRow(props: {
   // undefined when the folder dialog was cancelled. The host's file dialog cannot
   // return them directly: it refuses selections over 20 MB.
   browse?: () => Promise<BrowsedFolder | undefined>;
+  notify?: (title: string, description?: string) => void;
 }) {
   const [custom, setCustom] = createSignal(
     !MODEL_PRESETS.some((preset) => preset.value === props.value),
@@ -156,6 +161,7 @@ function ModelRow(props: {
   const saveDraft = () => {
     if (!valid()) return;
     props.save(draft());
+    props.notify?.("Model changed", displayName(draft()));
     // A typed name is no longer the file that was picked.
     setPicked(undefined);
   };
@@ -174,6 +180,7 @@ function ModelRow(props: {
     setDraft(file.path);
     props.save(file.path);
     setPicked(pickConfirmation(file));
+    props.notify?.("Model changed", displayName(file.path));
   };
   const pick = (next: string) => {
     if (next === CUSTOM) {
@@ -182,6 +189,7 @@ function ModelRow(props: {
     }
     setCustom(false);
     props.save(next);
+    props.notify?.("Model changed", displayName(next));
     setPicked(undefined);
   };
   const savedIsPreset = MODEL_PRESETS.some((preset) => preset.value === props.value);
@@ -191,7 +199,7 @@ function ModelRow(props: {
     custom() && !savedIsPreset
       ? [
           ...MODEL_PRESETS,
-          { value: props.value, label: props.value },
+          { value: props.value, label: displayName(props.value) },
           { value: CUSTOM, label: CUSTOM },
         ]
       : [...MODEL_PRESETS, { value: CUSTOM, label: CUSTOM }];
@@ -206,7 +214,7 @@ function ModelRow(props: {
           fallback={
             <props.ui.Menu
               trigger="button"
-              label={custom() ? CUSTOM : props.value}
+              label={custom() ? CUSTOM : displayName(props.value)}
               items={[
                 ...MODEL_PRESETS.map((preset) => ({
                   label: preset.label,
@@ -381,6 +389,7 @@ export function SettingsView(props: Props) {
         value={value().model}
         save={(next) => set("model", next)}
         browse={props.browse}
+        notify={props.notify}
         description={
           <>
             A preset, or Custom… for any whisper.cpp model from{" "}

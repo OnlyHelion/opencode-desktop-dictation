@@ -562,6 +562,7 @@ export default Plugin.define({
           settings={ctx.stores.settings}
           keys={() => ctx.keybinds.keybind(recordCommand)}
           browse={browse}
+          notify={(title, description) => notify({ title, description, variant: "success" })}
         />
       ),
     });

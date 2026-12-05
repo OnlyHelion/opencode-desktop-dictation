@@ -34,3 +34,12 @@ export function modelFileLabel(file: ModelFile): string {
 export function pickConfirmation(file: ModelFile): string {
   return `Using ${file.name}`;
 }
+
+// What a saved value shows as in the controls: a path collapses to its file name, so
+// a long .bin path cannot stretch the Model row or its dropdown. The full path stays
+// in the field and in the saved value; only the display collapses. Cuts on both
+// separator forms because a picked path may be either.
+export function displayName(value: string): string {
+  const cut = Math.max(value.lastIndexOf("\\"), value.lastIndexOf("/"));
+  return cut === -1 ? value : value.slice(cut + 1);
+}

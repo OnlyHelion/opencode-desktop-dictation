@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { folderBaseName, modelFileLabel, pickConfirmation } from "../src/model-row.ts";
+import { displayName, folderBaseName, modelFileLabel, pickConfirmation } from "../src/model-row.ts";
 import type { ModelFile } from "../src/whisper.ts";
 
 const file = (name: string, size: number): ModelFile => ({
@@ -36,4 +36,13 @@ test("modelFileLabel names the file and its size", () => {
 
 test("pickConfirmation names the file the pick applied", () => {
   assert.equal(pickConfirmation(file("ggml-small.en.bin", 1)), "Using ggml-small.en.bin");
+});
+
+test("displayName collapses a saved path to its file name", () => {
+  assert.equal(displayName("small.en"), "small.en");
+  assert.equal(
+    displayName("C:\\Users\\tonyc\\.local\\share\\whisper-cpp\\ggml-large-v3-turbo-q5_0.bin"),
+    "ggml-large-v3-turbo-q5_0.bin",
+  );
+  assert.equal(displayName("/models/ggml-small.en.bin"), "ggml-small.en.bin");
 });
