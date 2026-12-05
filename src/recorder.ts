@@ -119,10 +119,18 @@ export async function record(): Promise<Recording> {
       await stopped;
       release();
       const encoded = await new Blob(chunks).arrayBuffer();
+      // A mic that delivered nothing (device glitch, exclusive-mode hold) leaves
+      // no decodable bytes, and decodeAudioData rejects on an empty buffer, which
+      // would kill the whole dictation with a cryptic error. Return silence
+      // instead: the final pass hears nothing and the user gets a clear message.
+      if (encoded.byteLength === 0) return encodeWav(new Float32Array(0));
       const context = new AudioContext({ sampleRate: SAMPLE_RATE });
       try {
         const audio = await context.decodeAudioData(encoded);
         return encodeWav(audio.getChannelData(0));
+      } catch (err) {
+        console.error("[dictation] could not decode the recording", err);
+        return encodeWav(new Float32Array(0));
       } finally {
         await context.close();
       }

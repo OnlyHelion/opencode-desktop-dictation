@@ -59,6 +59,25 @@ const formatElapsed = (ms: number) => {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 };
 
+// Desktop hides the real defect behind a generic IPC message on err.cause, and the
+// renderer log serializes nested objects shallowly ("[object Object]"), so flatten
+// the error chain into one string before logging it. Bounded depth keeps cycles safe.
+const dumpError = (err: unknown, depth = 6): string => {
+  const walk = (value: unknown, left: number): string => {
+    if (left <= 0 || value === null || typeof value !== "object") return String(value);
+    if (value instanceof Error) {
+      const cause = (value as Error & { cause?: unknown }).cause;
+      const inner = cause === undefined ? "" : ` | cause: ${walk(cause, left - 1)}`;
+      return `${value.name}: ${value.message}${inner}`;
+    }
+    const entries = Object.entries(value as Record<string, unknown>).map(
+      ([key, item]) => `${key}=${walk(item, left - 1)}`,
+    );
+    return `{${entries.join(", ")}}`;
+  };
+  return walk(err, depth);
+};
+
 type Status =
   | { kind: "dictating"; elapsed: number; heard: boolean }
   | { kind: "transcribing" }
@@ -340,6 +359,11 @@ export default Plugin.define({
       try {
         const { model, language } = settings();
         text = await whisper.transcribe({ wav: await current.stop(), model, language });
+      } catch (err) {
+        // The server log only sees calls that arrive; a rejection here means the
+        // window-side or IPC side failed. renderer.log is the place to look.
+        console.error("[dictation] final pass failed", dumpError(err));
+        throw err;
       } finally {
         setStatus(undefined);
       }
@@ -387,6 +411,7 @@ export default Plugin.define({
       try {
         await (recording ? finish(recording) : start(hold));
       } catch (err) {
+        console.error("[dictation] dictation failed", dumpError(err));
         discard();
         notify({ title: err instanceof Error ? err.message : String(err), variant: "error" });
       } finally {
@@ -476,11 +501,7 @@ export default Plugin.define({
           // Desktop wraps handler failures in a generic message and hides the real
           // defect on err.cause; renderer console lines land in the app's
           // renderer.log, so dump the whole error there before guiding the user.
-          console.error(
-            "[dictation] model picker failed",
-            err,
-            err instanceof Error ? err.cause : undefined,
-          );
+          console.error("[dictation] model picker failed", dumpError(err));
           notify({
             title: "Could not pick a model file",
             description: `${err instanceof Error ? err.message : String(err)}. You can type the model file path in the field instead.`,
