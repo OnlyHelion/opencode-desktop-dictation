@@ -247,7 +247,10 @@ export async function transcribe(
   try {
     assertWav(wav);
     fs.writeFileSync(file, wav);
-    const args = ["-m", input.model, "-f", file, "-l", input.language, "-np", "-nt"];
+    // whisper-cli defaults to a handful of threads: measured ~8 s for an 8 s clip on a
+    // 32-core box, 2.9 s with 16. Cap at 16; the gain flattens past that.
+    const threads = String(Math.max(1, Math.min(os.cpus().length, 16)));
+    const args = ["-m", input.model, "-f", file, "-l", input.language, "-np", "-nt", "-t", threads];
     const { code, stdout, stderr } = await run(input.binary, args);
     // whisper-cli exits 0 on an unknown language and prints the error instead.
     const languageError = stderr.match(/error: unknown language '([^']+)'/);
