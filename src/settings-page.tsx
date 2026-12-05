@@ -126,10 +126,17 @@ const MODEL_PRESETS = [
 // the typed-name field under the dropdown.
 const CUSTOM = "Custom…";
 const CUSTOM_LABEL = "Custom";
-// Browse… and Apply are the two buttons of the control column's right edge; the host
-// sizes them to their text, which made them look mismatched stacked on each other. An
-// inline width beats the host's fit-content rule and keeps them identical.
-const EQUAL_BUTTON_WIDTH = { width: "72px" };
+// Browse and Apply are the two buttons stacked on the control column's right edge;
+// the host sizes settings buttons to their text (button-v2 { width: fit-content }),
+// which made them look mismatched, and the Button component does not forward a style
+// prop, so the equal width rides on a class plus a stylesheet injected into the
+// document head once. The !important beats the host's non-important fit-content rule.
+const EQUAL_BUTTON_CLASS = "dictation-equal-btn";
+if (typeof document !== "undefined") {
+  const style = document.createElement("style");
+  style.textContent = `.${EQUAL_BUTTON_CLASS} { width: 72px !important; }`;
+  document.head.append(style);
+}
 
 // The chevron field with a checkmarked list (ui.Select) ships in newer Desktop runtimes than
 // the SDK types this repo compiles against (2.2.5 has no Select). The runtime ui object comes
@@ -140,18 +147,6 @@ type UiSelectProps = {
   onChange: (value: string) => void;
   label: string;
   placeholder?: string;
-};
-
-// The SDK types (2.2.5) do not declare style on Button, but the runtime spreads the
-// leftover props onto the native <button>, so an inline style reaches the element.
-// That is what gives Browse and Apply one identical width, beating the host's
-// fit-content rule for buttons in the settings dialog.
-type EqualWidthButtonProps = {
-  variant?: string;
-  disabled?: boolean;
-  onClick?: () => void;
-  style?: { width?: string };
-  children?: JSX.Element;
 };
 
 // The preset dropdown, the Custom… row it can open, and the transient folder panel.
@@ -260,7 +255,7 @@ function ModelRow(props: {
   const Select = (props.ui as Ui & { Select?: (select: UiSelectProps) => JSX.Element }).Select as
     | ((select: UiSelectProps) => JSX.Element)
     | undefined;
-  const EqualButton = props.ui.Button as unknown as (button: EqualWidthButtonProps) => JSX.Element;
+
   return (
     <Row title="Model" description={props.description} align="start">
       {/* Variant C's fixed-width control column. The host's control slot is
@@ -330,13 +325,13 @@ function ModelRow(props: {
               refreshes the panel in place, a cancelled one leaves it as it was. */}
           <Show when={props.browse !== undefined}>
             <span class="flex justify-end">
-              <EqualButton
+              <props.ui.Button
                 variant="neutral"
-                style={EQUAL_BUTTON_WIDTH}
+                class={EQUAL_BUTTON_CLASS}
                 onClick={() => void browse()}
               >
                 Browse
-              </EqualButton>
+              </props.ui.Button>
             </span>
           </Show>
           {/* The Custom… row: the typed name under the dropdown, Apply under Browse….
@@ -354,14 +349,14 @@ function ModelRow(props: {
                 invalid={!valid()}
               />
             </div>
-            <EqualButton
+            <props.ui.Button
               variant="neutral"
               disabled={!valid()}
-              style={EQUAL_BUTTON_WIDTH}
+              class={EQUAL_BUTTON_CLASS}
               onClick={saveDraft}
             >
               Apply
-            </EqualButton>
+            </props.ui.Button>
           </Show>
         </div>
         {/* The folder panel. Every file is a full-width row - name left, size right -
