@@ -13,6 +13,7 @@ import {
   type ToastOptions,
 } from "@opencode/plugin/gui";
 import { dedupeChunk } from "./chunks.ts";
+import { type BrowsedFolder } from "./model-row.ts";
 import { type Chunk, type Recording, record } from "./recorder.ts";
 import {
   ensureChunkServer,
@@ -37,7 +38,6 @@ import {
   modelSize,
   transcribe,
   whisperThreads,
-  type ModelFile,
 } from "./whisper.ts";
 import { MAX_SECONDS } from "./wav.ts";
 
@@ -498,13 +498,14 @@ export default Plugin.define({
     // refuses selections over 20 MB (its attachment limit), which every whisper
     // model exceeds, so Browse picks a FOLDER and the main process lists the
     // .bin files inside it for a second pick in the settings row. Cancelled
-    // folders resolve to undefined; a failed listing toasts and resolves to [].
+    // folders resolve to undefined; a failed listing toasts and resolves to the
+    // folder with no files, so the row still says where it looked.
     // Hidden on web, where ctx.desktop does not exist.
     const browse = (() => {
       // Captured in a local: ctx.desktop's narrowing does not survive the closure.
       const desktop = ctx.desktop;
       if (!desktop) return undefined;
-      return async (): Promise<readonly ModelFile[] | undefined> => {
+      return async (): Promise<BrowsedFolder | undefined> => {
         let folder: string | undefined;
         try {
           [folder] = await desktop.pick({
@@ -525,7 +526,9 @@ export default Plugin.define({
         }
         if (folder === undefined) return undefined;
         try {
-          return await whisper.listModels(folder);
+          // The row heads its list with the folder's name, so the path travels with
+          // the files rather than being read back out of one of their paths.
+          return { folder, files: await whisper.listModels(folder) };
         } catch (err) {
           console.error("[dictation] model folder listing failed", dumpError(err));
           notify({
@@ -535,7 +538,7 @@ export default Plugin.define({
             description: `${err instanceof Error ? err.message : String(err)}. Restart Desktop if this persists.`,
             variant: "error",
           });
-          return [];
+          return { folder, files: [] };
         }
       };
     })();

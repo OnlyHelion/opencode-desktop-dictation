@@ -1,5 +1,11 @@
-import { Show, createSignal, type Accessor, type JSX } from "solid-js";
+import { For, Show, createEffect, createSignal, type Accessor, type JSX } from "solid-js";
 import type { Persisted, System, Ui } from "@opencode/plugin/gui";
+import {
+  type BrowsedFolder,
+  folderBaseName,
+  modelFileLabel,
+  pickConfirmation,
+} from "./model-row.ts";
 import {
   DEFAULT_LANGUAGE,
   DEFAULT_MODEL,
@@ -8,17 +14,17 @@ import {
   isLanguage,
   isModelSetting,
 } from "./settings.ts";
-import { formatSize, type ModelFile } from "./whisper.ts";
+import { type ModelFile } from "./whisper.ts";
 
 type Props = {
   ui: Ui;
   system: System;
   settings: Persisted<Settings, Settings>;
   keys: Accessor<readonly string[]>;
-  // The Model row's Browse button: resolves to the .bin files in the folder the
-  // user picked, or undefined when the folder dialog was cancelled. Undefined on
+  // The Model row's Browse button: resolves to the folder the user picked and the
+  // .bin files in it, or undefined when the folder dialog was cancelled. Undefined on
   // web (no ctx.desktop), where the Browse button is hidden.
-  browse?: () => Promise<readonly ModelFile[] | undefined>;
+  browse?: () => Promise<BrowsedFolder | undefined>;
 };
 
 // The markup of the host's settings screens, whose stylesheet gives the page its look. Desktop 2.2.5 has no
@@ -124,33 +130,50 @@ function ModelRow(props: {
   value: string;
   save: (value: string) => void;
   description: JSX.Element;
-  // Browse… resolves to the .bin files in the folder the user picked, or
-  // undefined when the folder dialog was cancelled. The host's file dialog
-  // cannot return them directly: it refuses selections over 20 MB.
-  browse?: () => Promise<readonly ModelFile[] | undefined>;
+  // Browse… resolves to the folder the user picked and the .bin files in it, or
+  // undefined when the folder dialog was cancelled. The host's file dialog cannot
+  // return them directly: it refuses selections over 20 MB.
+  browse?: () => Promise<BrowsedFolder | undefined>;
 }) {
   const [custom, setCustom] = createSignal(
     !MODEL_PRESETS.some((preset) => preset.value === props.value),
   );
   const [draft, setDraft] = createSignal(props.value);
+  // The last browsed folder and its .bin files, listed inline under the field.
+  const [folder, setFolder] = createSignal<BrowsedFolder | undefined>(undefined);
+  // What the last pick applied, as a note beside the field. A pick with no visible
+  // effect is indistinguishable from a click that never landed, which is what made
+  // the old floating list look broken even when it worked.
+  const [picked, setPicked] = createSignal<string | undefined>(undefined);
   // Names and picked paths are both valid here; the dialog only ever returns paths.
   const valid = () => draft() !== "" && isModelSetting(draft());
+  // The field follows the saved value whenever that value changes: a pick, a
+  // preset or a save from another window. It deliberately reads nothing of the
+  // draft, so typing cannot re-trigger it and fight the user's keystrokes.
+  createEffect(() => {
+    setDraft(props.value);
+  });
   const saveDraft = () => {
-    if (valid()) props.save(draft());
+    if (!valid()) return;
+    props.save(draft());
+    // A typed name is no longer the file that was picked.
+    setPicked(undefined);
   };
-  const [folderFiles, setFolderFiles] = createSignal<readonly ModelFile[]>([]);
-  const [folderNote, setFolderNote] = createSignal<string | undefined>(undefined);
-  // Save a picked model path at once and show it in the field, so the control
-  // never keeps pointing at the old value while the pick sits unsaved.
+  const editDraft = (next: string) => {
+    setDraft(next);
+    setPicked(undefined);
+  };
   const browse = async () => {
-    const files = await props.browse?.();
-    if (files === undefined) return;
-    setFolderFiles(files);
-    setFolderNote(files.length === 0 ? "No .bin files in that folder." : undefined);
+    const browsed = await props.browse?.();
+    if (browsed === undefined) return;
+    setFolder(browsed);
   };
-  const pickFile = (path: string) => {
-    setDraft(path);
-    props.save(path);
+  // Save a picked model path at once and say so, so the control never keeps
+  // pointing at the old value while the pick sits unsaved.
+  const pickFile = (file: ModelFile) => {
+    setDraft(file.path);
+    props.save(file.path);
+    setPicked(pickConfirmation(file));
   };
   const pick = (next: string) => {
     if (next === CUSTOM) {
@@ -159,6 +182,7 @@ function ModelRow(props: {
     }
     setCustom(false);
     props.save(next);
+    setPicked(undefined);
   };
   const savedIsPreset = MODEL_PRESETS.some((preset) => preset.value === props.value);
   // A saved name outside the presets becomes its own option in custom mode, so the control
@@ -214,7 +238,7 @@ function ModelRow(props: {
                 label="Model name"
                 value={draft()}
                 placeholder={DEFAULT_MODEL}
-                onInput={setDraft}
+                onInput={editDraft}
                 onSubmit={saveDraft}
                 invalid={!valid()}
               />
@@ -228,43 +252,57 @@ function ModelRow(props: {
               </props.ui.Button>
             </Show>
           </div>
-          {/* The .bin files of the last browsed folder: the host's file dialog
-              refuses them by size, so the pick happens here instead. */}
-          <Show when={folderFiles().length > 0}>
-            <Show
-              when={Select !== undefined}
-              fallback={
-                <props.ui.Menu
-                  trigger="button"
-                  label="Model file"
-                  items={folderFiles().map((file) => ({
-                    label: `${file.name} (${formatSize(file.size)})`,
-                    onSelect: () => pickFile(file.path),
-                  }))}
-                />
-              }
-            >
-              {Select !== undefined ? (
-                <Select
-                  label="Model file"
-                  options={folderFiles().map((file) => ({
-                    value: file.path,
-                    label: `${file.name} (${formatSize(file.size)})`,
-                  }))}
-                  value={
-                    folderFiles().some((file) => file.path === props.value)
-                      ? props.value
-                      : undefined
-                  }
-                  onChange={pickFile}
-                />
-              ) : (
-                <span />
-              )}
-            </Show>
+          {/* The only proof a pick landed: the field alone can look unchanged when
+              the saved value already equals what was clicked. */}
+          <Show when={picked() !== undefined}>
+            <span class="text-11-regular text-v2-text-text-muted">{picked()}</span>
           </Show>
-          <Show when={folderNote() !== undefined}>
-            <span class="text-11-regular text-v2-text-text-muted">{folderNote()}</span>
+          {/* The .bin files of the last browsed folder, as inline rows. The host's
+              file dialog refuses them by size, and its floating menu did not deliver
+              a click on this host, so every file is a button of its own: no overlay
+              between the user and the handler, and the row the setting already
+              points at carries the app's check icon. */}
+          <Show when={folder()}>
+            {(browsed) => (
+              <div
+                style={{
+                  display: "flex",
+                  "flex-direction": "column",
+                  // Rows keep their own width: a stretched button would centre its
+                  // text, which reads as a label rather than as something to click.
+                  "align-items": "flex-start",
+                  gap: "6px",
+                  padding: "8px",
+                  border: "1px solid rgba(128, 128, 128, 0.3)",
+                  "border-radius": "8px",
+                }}
+              >
+                <span class="text-11-regular text-v2-text-text-muted">
+                  {`Models in ${folderBaseName(browsed().folder)}`}
+                </span>
+                <Show
+                  when={browsed().files.length > 0}
+                  fallback={
+                    <span class="text-11-regular text-v2-text-text-muted">
+                      No .bin files in that folder.
+                    </span>
+                  }
+                >
+                  <For each={browsed().files}>
+                    {(file) => (
+                      <props.ui.Button
+                        variant="neutral"
+                        size="small"
+                        icon={file.path === props.value ? "check" : undefined}
+                        onClick={() => pickFile(file)}
+                      >
+                        {modelFileLabel(file)}
+                      </props.ui.Button>
+                    )}
+                  </For>
+                </Show>
+              </div>
+            )}
           </Show>
         </Show>
       </div>
