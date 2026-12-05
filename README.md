@@ -37,9 +37,9 @@ prompt. Change the key in **Settings → Shortcuts**.
 
 Open **Settings → Dictation**.
 
-| Setting            | Default               | What it does                                                                                                                         |
-| ------------------ | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| Push-to-talk       | Off                   | Hold the shortcut while you talk, and let go to stop. Off: press once to start, once to stop.                                        |
-| Send automatically | Off                   | Send the transcript as soon as it is ready.                                                                                          |
-| Language           | `en`                  | A whisper language code such as `fr`, or `auto` to detect it (adds a short delay).                                                   |
-| Model              | `large-v3-turbo-q5_0` | Any [whisper.cpp model](https://huggingface.co/ggerganov/whisper.cpp/tree/main), without `ggml-` and `.bin`. Downloads on first use. |
+| Setting            | Default    | What it does                                                                                                                                                     |
+| ------------------ | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Push-to-talk       | Off        | Hold the shortcut while you talk, and let go to stop. Off: press once to start, once to stop.                                                                    |
+| Send automatically | Off        | Send the transcript as soon as it is ready.                                                                                                                      |
+| Language           | `en`       | A whisper language code such as `fr`, or `auto` to detect it (adds a short delay).                                                                               |
+| Model              | `small.en` | Preset dropdown or Custom…: any [whisper.cpp model](https://huggingface.co/ggerganov/whisper.cpp/tree/main), without `ggml-` and `.bin`. Downloads on first use. |

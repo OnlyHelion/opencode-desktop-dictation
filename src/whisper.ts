@@ -10,7 +10,8 @@ import { assertWav } from "./wav.ts";
 
 // Checked even if Hugging Face serves a different file. Other models use the hash Hugging Face reports.
 const MODEL_SHA256: Record<string, string> = {
-  [DEFAULT_MODEL]: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+  "large-v3-turbo-q5_0": "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+  [DEFAULT_MODEL]: "c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d",
 };
 const MAX_MODEL_BYTES = 4e9;
 

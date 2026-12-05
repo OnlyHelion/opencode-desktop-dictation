@@ -1,6 +1,6 @@
 import { Schema } from "effect";
 
-export const DEFAULT_MODEL = "large-v3-turbo-q5_0";
+export const DEFAULT_MODEL = "small.en";
 export const DEFAULT_LANGUAGE = "en";
 export const MODELS_URL = "https://huggingface.co/ggerganov/whisper.cpp/tree/main";
 
