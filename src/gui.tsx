@@ -516,7 +516,7 @@ export default Plugin.define({
         model: resolved.modelFile,
         language: resolved.language,
       });
-      log("debug", `Transcribed ${what}: ${wav.length} bytes in ${Date.now() - started} ms`);
+      log("info", `Transcribed ${what}: ${wav.length} bytes in ${Date.now() - started} ms`);
       return text;
     };
 
@@ -595,6 +595,7 @@ export default Plugin.define({
         const serverBinary = findWhisperServer();
         if (serverBinary !== undefined) {
           try {
+            const started = Date.now();
             await ensureChunkServer({
               binary: serverBinary,
               model: modelFile,
@@ -602,13 +603,16 @@ export default Plugin.define({
               threads: whisperThreads(),
             });
             const text = await transcribeChunkServer(wav);
-            log("debug", "chunk via server");
+            // Info level so opencode.log records which path served the chunk and
+            // how long it took: the first chunk of a session includes the server
+            // start + model load, later ones are inference only.
+            log("info", `chunk via server in ${Date.now() - started} ms`);
             return text;
           } catch (err) {
             // No stopServer() here on purpose: it would clear the poison and
             // make every later chunk retry (and stall on) a broken server.
             const reason = err instanceof Error ? err.message : String(err);
-            log("debug", `chunk via cli (${reason})`);
+            log("info", `chunk via cli (${reason})`);
           }
         }
         return transcribeViaCli(wav, { modelFile, binary, language: resolvedLanguage }, "chunk");
