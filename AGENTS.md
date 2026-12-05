@@ -43,3 +43,17 @@ rest first: `git stash push --keep-index`.
 Put the repo's absolute path in the `plugins` list of
 `~/.config/opencode/opencode.jsonc`. Desktop loads the working tree: run
 `npm run bundle`, then restart Desktop after each change.
+
+## Agent skills
+
+### Issue tracker
+
+GitHub Issues on the fork `OnlyHelion/opencode-dictation`. This clone's `gh` resolves to the upstream qonto repo, so always pass `--repo OnlyHelion/opencode-dictation`. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default five-role vocabulary: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `GLOSSARY.md` + `docs/adr/` at the repo root. See `docs/agents/domain.md`.
