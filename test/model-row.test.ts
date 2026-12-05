@@ -44,18 +44,18 @@ test("pickConfirmation names the file the pick applied", () => {
   assert.equal(pickConfirmation(file("ggml-small.en.bin", 1)), "Using ggml-small.en.bin");
 });
 
-test("clipLabel keeps the tail of a too-long label behind a leading ellipsis", () => {
+test("clipLabel drops the tail of a too-long label behind a trailing ellipsis", () => {
   // A realistic name stays untouched.
   assert.equal(clipLabel("ggml-large-v3-turbo-q5_0.bin"), "ggml-large-v3-turbo-q5_0.bin");
   const long = `${"a".repeat(20)}-turbo-q5_0.bin`;
   const clipped = clipLabel(long);
   assert.equal(clipped.length, 32);
-  assert.ok(clipped.startsWith("…"));
-  assert.ok(clipped.endsWith("q5_0.bin"));
-  assert.equal(clipped, `…${long.slice(-31)}`);
+  assert.ok(clipped.startsWith("aaaa"));
+  assert.ok(clipped.endsWith("…"));
+  assert.equal(clipped, `${long.slice(0, 31)}…`);
   // The cap is parameterised for callers that need a tighter budget.
   assert.equal(clipLabel("short.bin", 9), "short.bin");
-  assert.equal(clipLabel("1234567890", 8), "…4567890");
+  assert.equal(clipLabel("1234567890", 8), "1234567…");
 });
 
 test("displayName collapses a saved path to its file name", () => {

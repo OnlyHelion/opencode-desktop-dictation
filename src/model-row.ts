@@ -47,10 +47,9 @@ export function displayName(value: string): string {
 // Hard cap on the trigger's label. The select is right-anchored (chevron locked next
 // to Browse…), and the host ships no ellipsis rule of its own for the value text: a
 // name longer than the control would wrap or overflow the fixed-height trigger. This
-// keeps the tail - the identifying suffix, sitting against the chevron - and drops the
-// head behind a leading ellipsis, the same direction the control grows in. The
-// dropdown list still carries the full label, so nothing is lost, only not in the
-// trigger.
+// keeps the head and drops the tail behind a trailing ellipsis, so the name reads from
+// the start up to whatever fits. The dropdown list still carries the full label, so
+// nothing is lost, only not in the trigger.
 export function clipLabel(label: string, max = 32): string {
-  return label.length <= max ? label : `…${label.slice(-(max - 1))}`;
+  return label.length <= max ? label : `${label.slice(0, max - 1)}…`;
 }
