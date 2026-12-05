@@ -1,6 +1,6 @@
 # AGENTS.md - opencode-dictation
 
-OpenCode Desktop GUI plugin, macOS only, whisper.cpp only. No TUI part, no LLM.
+OpenCode Desktop GUI plugin, macOS and Windows, whisper.cpp only. No TUI part, no LLM.
 
 ## Key invariants
 
@@ -14,6 +14,9 @@ OpenCode Desktop GUI plugin, macOS only, whisper.cpp only. No TUI part, no LLM.
   `whisper-cli` work lives there.
 - The Ipc id must start with the package name: `opencode-dictation.whisper`.
 - Desktop's PATH is minimal, so `whisper-cli` is looked up in Homebrew dirs too.
+  On Windows the managed runtime dir (`%LOCALAPPDATA%\opencode-dictation\bin`,
+  auto-downloaded from the pinned ggml-org release and checksum-verified) is
+  checked first, and `whisper-cli.exe` is the binary name.
 - Settings live in plugin storage (`Store.global`) and are edited in Settings →
   Dictation. `opencode.jsonc` options are not read. The window passes model and
   language on each Ipc call, and main validates them again.

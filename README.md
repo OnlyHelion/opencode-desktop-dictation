@@ -1,6 +1,6 @@
 # opencode-dictation
 
-Local voice dictation for the [OpenCode](https://opencode.ai) Desktop app on macOS.
+Local voice dictation for the [OpenCode](https://opencode.ai) Desktop app on macOS and Windows.
 
 ![Dictating a message into the OpenCode prompt](assets/demo.gif)
 
@@ -11,24 +11,26 @@ Local voice dictation for the [OpenCode](https://opencode.ai) Desktop app on mac
 
 ## Requirements
 
-- macOS, OpenCode Desktop 2.2.5 or later
-- whisper.cpp:
+- OpenCode Desktop 2.2.5 or later
+- macOS: whisper.cpp:
 
 ```bash
 brew install whisper-cpp
 ```
 
+- Windows: nothing to install. The official whisper.cpp CPU build is downloaded, checksum-verified, and extracted on first dictation.
+
 ## Install
 
 ```bash
-opencode plugin add github:qonto/opencode-dictation
+opencode plugin add github:OnlyHelion/opencode-dictation
 ```
 
-Then restart Desktop.
+Then restart Desktop. To load from a local checkout instead, put the repo's absolute path in the `plugins` list of `~/.config/opencode/opencode.jsonc`.
 
 ## Usage
 
-Press `⌘D` to start recording, and again to stop. The transcript goes into the
+Press `⌘D` (macOS) or `Ctrl+D` (Windows) to start recording, and again to stop. The transcript goes into the
 prompt. Change the key in **Settings → Shortcuts**.
 
 ## Settings

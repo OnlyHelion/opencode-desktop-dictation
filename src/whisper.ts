@@ -25,6 +25,25 @@ const MODEL_DIRS = [
 const BINARY_DIRS = ["/opt/homebrew/bin", "/usr/local/bin"];
 const TIMEOUT_MS = 120_000;
 
+// Windows runtime: the official ggml-org/whisper.cpp release with prebuilt CPU binaries.
+// Only "b"-tagged CI releases currently bundle Windows assets; bump the tag when that changes.
+const RUNTIME_RELEASE = "b5907";
+const RUNTIME_RELEASE_URL = `https://api.github.com/repos/ggml-org/whisper.cpp/releases/tags/${RUNTIME_RELEASE}`;
+const MAX_RUNTIME_BYTES = 100e6;
+
+const IS_WINDOWS = process.platform === "win32";
+const WHISPER_BIN = IS_WINDOWS ? "whisper-cli.exe" : "whisper-cli";
+const RUNTIME_ASSET =
+  process.arch === "arm64" ? "whisper-bin-win-cpu-arm64.zip" : "whisper-bin-x64.zip";
+// Where downloadRuntime() extracts the build on Windows. macOS keeps using Homebrew's whisper-cli.
+const RUNTIME_DIR = IS_WINDOWS
+  ? path.join(
+      process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local"),
+      "opencode-dictation",
+      "bin",
+    )
+  : path.join(DOWNLOAD_DIR, "runtime");
+
 const fileName = (model: string) => `ggml-${model}.bin`;
 const modelUrl = (model: string) =>
   `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/${fileName(model)}`;
@@ -44,12 +63,29 @@ const isExecutable = (file: string) => {
   }
 };
 
-export function findWhisper(): string | undefined {
-  const dirs = [...BINARY_DIRS, ...(process.env.PATH ?? "").split(path.delimiter)];
-  return dirs
-    .filter((dir) => path.isAbsolute(dir))
-    .map((dir) => path.join(dir, "whisper-cli"))
+// The zip layout can shift between builds, so look one directory deep in the managed dir too.
+function findWhisperIn(dir: string): string | undefined {
+  const direct = path.join(dir, WHISPER_BIN);
+  if (isExecutable(direct)) return direct;
+  if (!IS_WINDOWS || !fs.existsSync(dir)) return undefined;
+  return fs
+    .readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => path.join(dir, entry.name, WHISPER_BIN))
     .find(isExecutable);
+}
+
+export function findWhisper(): string | undefined {
+  const dirs = [
+    ...(IS_WINDOWS ? [RUNTIME_DIR] : []),
+    ...BINARY_DIRS,
+    ...(process.env.PATH ?? "").split(path.delimiter),
+  ].filter((dir) => path.isAbsolute(dir));
+  for (const dir of dirs) {
+    const file = dir === RUNTIME_DIR ? findWhisperIn(dir) : path.join(dir, WHISPER_BIN);
+    if (file !== undefined && isExecutable(file)) return file;
+  }
+  return undefined;
 }
 
 export function formatSize(bytes: number): string {
@@ -115,6 +151,78 @@ export async function downloadModel(model: string) {
   } catch (err) {
     fs.rmSync(partial, { force: true });
     throw err;
+  }
+}
+
+interface RuntimeAsset {
+  name: string;
+  url: string;
+  size: number;
+  sha256: string;
+}
+
+let runtimeAssetPromise: Promise<RuntimeAsset> | undefined;
+
+// GitHub reports the release asset's size and sha256 digest. The CPU build is a few MB.
+async function fetchRuntimeAsset(): Promise<RuntimeAsset> {
+  const response = await fetch(RUNTIME_RELEASE_URL, {
+    headers: { Accept: "application/vnd.github+json", "User-Agent": "opencode-dictation" },
+  });
+  if (!response.ok) throw new Error(`whisper.cpp release lookup failed: HTTP ${response.status}`);
+  const release = (await response.json()) as {
+    assets?: { name?: string; size?: number; digest?: string; browser_download_url?: string }[];
+  };
+  const asset = release.assets?.find((entry) => entry.name === RUNTIME_ASSET);
+  const sha256 = /^sha256:([0-9a-f]{64})$/.exec(asset?.digest ?? "")?.[1];
+  const size = asset?.size ?? 0;
+  if (!asset?.browser_download_url || !sha256 || !(size > 0))
+    throw new Error(`No verified ${RUNTIME_ASSET} in whisper.cpp release ${RUNTIME_RELEASE}`);
+  if (size > MAX_RUNTIME_BYTES) throw new Error("whisper.cpp runtime is larger than expected");
+  return { name: RUNTIME_ASSET, url: asset.browser_download_url, size, sha256 };
+}
+
+// Memoized; a failed lookup clears the cache so the next attempt retries.
+function runtimeAsset(): Promise<RuntimeAsset> {
+  const pending =
+    runtimeAssetPromise ??
+    fetchRuntimeAsset().catch((err) => {
+      runtimeAssetPromise = undefined;
+      throw err;
+    });
+  runtimeAssetPromise = pending;
+  return pending;
+}
+
+// Downloads and extracts the official Windows build into RUNTIME_DIR.
+// tar.exe ships with Windows 10 and later, and System32 is on even Desktop's minimal PATH.
+export async function downloadRuntime(): Promise<string> {
+  const asset = await runtimeAsset();
+  fs.mkdirSync(RUNTIME_DIR, { recursive: true });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-dictation-"));
+  const zip = path.join(dir, asset.name);
+  try {
+    const response = await fetch(asset.url);
+    if (!response.ok || !response.body)
+      throw new Error(`Runtime download failed: HTTP ${response.status}`);
+    await writeVerified(
+      Readable.fromWeb(response.body as import("node:stream/web").ReadableStream),
+      zip,
+      { sha256: asset.sha256, size: asset.size },
+    );
+    const tar = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe");
+    let extracted;
+    try {
+      extracted = await run(tar, ["-xf", zip, "-C", RUNTIME_DIR]);
+    } catch {
+      throw new Error("Could not run tar.exe; Windows 10 version 1803 or later is required");
+    }
+    const { code, stderr } = extracted;
+    if (code !== 0) throw new Error(`Extraction failed: ${stderr.trim().split("\n").pop()}`);
+    const binary = findWhisper();
+    if (!binary) throw new Error(`${WHISPER_BIN} not found after extraction`);
+    return binary;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 

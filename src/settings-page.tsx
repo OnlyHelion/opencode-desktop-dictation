@@ -107,7 +107,7 @@ export function SettingsView(props: Props) {
   return (
     <Layout
       title="Dictation"
-      description="Voice dictation on your Mac with whisper.cpp. No audio leaves the machine."
+      description="Voice dictation with whisper.cpp. No audio leaves the machine."
     >
       <Row
         title="Shortcut"

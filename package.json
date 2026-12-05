@@ -1,8 +1,8 @@
 {
   "name": "opencode-dictation",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "private": true,
-  "description": "Local voice dictation for OpenCode Desktop on macOS, with whisper.cpp.",
+  "description": "Local voice dictation for OpenCode Desktop on macOS and Windows, with whisper.cpp.",
   "homepage": "https://github.com/qonto/opencode-dictation#readme",
   "bugs": "https://github.com/qonto/opencode-dictation/issues",
   "license": "MIT",

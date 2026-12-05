@@ -14,7 +14,14 @@ import {
 import { type Recording, record } from "./recorder.ts";
 import { SettingsView } from "./settings-page.tsx";
 import { DEFAULT_SETTINGS, Settings, resolveLanguage, resolveModel } from "./settings.ts";
-import { downloadModel, findModel, findWhisper, modelSize, transcribe } from "./whisper.ts";
+import {
+  downloadModel,
+  downloadRuntime,
+  findModel,
+  findWhisper,
+  modelSize,
+  transcribe,
+} from "./whisper.ts";
 import { MAX_SECONDS } from "./wav.ts";
 
 // RMS above this counts as sound. Silence with noise suppression stays well below.
@@ -37,7 +44,7 @@ const formatElapsed = (ms: number) => {
 type Status =
   | { kind: "dictating"; elapsed: number; heard: boolean }
   | { kind: "transcribing" }
-  | { kind: "downloading"; size: string };
+  | { kind: "downloading"; what: string };
 
 const DictationIpc = Ipc.define({
   id: "opencode-dictation.whisper",
@@ -49,10 +56,12 @@ const DictationIpc = Ipc.define({
         model: Schema.Boolean,
         name: Schema.String,
         size: Schema.String,
+        platform: Schema.String,
         error: Schema.optional(Schema.String),
       }),
     },
     download: { input: Schema.String },
+    downloadRuntime: { output: Schema.String },
     transcribe: {
       input: Schema.Struct({
         wav: Schema.Uint8Array,
@@ -65,7 +74,7 @@ const DictationIpc = Ipc.define({
 });
 
 export default Plugin.define({
-  os: ["macos"],
+  os: ["macos", "windows"],
   stores: {
     settings: Store.global(Settings, DEFAULT_SETTINGS),
     intro: Store.global(Schema.Struct({ seen: Schema.Boolean }), { seen: false }),
@@ -129,12 +138,35 @@ export default Plugin.define({
         return false;
       }
       if (!check.whisper) {
-        notify({
-          title: "whisper-cli not found",
-          description: "Install it with: brew install whisper-cpp",
-          variant: "error",
+        if (check.platform === "darwin") {
+          notify({
+            title: "whisper-cli not found",
+            description: "Install it with: brew install whisper-cpp",
+            variant: "error",
+          });
+          return false;
+        }
+        const downloaded = await ctx.dialogs.confirm({
+          title: "Download the whisper.cpp runtime?",
+          description:
+            "Dictation needs whisper-cli. The official CPU build is downloaded once from GitHub releases, checksum-verified, and extracted into your local app data.",
+          confirm: "Download",
         });
-        return false;
+        if (!downloaded) return false;
+        setStatus({ kind: "downloading", what: "whisper.cpp runtime" });
+        try {
+          await whisper.downloadRuntime();
+        } finally {
+          setStatus(undefined);
+        }
+        if (!(await whisper.check(settings().model)).whisper) {
+          notify({
+            title: "whisper-cli not found",
+            description: "The runtime download finished but no usable binary appeared.",
+            variant: "error",
+          });
+          return false;
+        }
       }
       if (check.model) return true;
       const confirmed = await ctx.dialogs.confirm({
@@ -143,7 +175,7 @@ export default Plugin.define({
         confirm: "Download",
       });
       if (!confirmed) return false;
-      setStatus({ kind: "downloading", size: check.size });
+      setStatus({ kind: "downloading", what: `speech model (${check.size})` });
       try {
         await whisper.download(check.name);
       } finally {
@@ -224,7 +256,7 @@ export default Plugin.define({
       show: (): ComposerPillView | undefined => {
         const current = status();
         if (current?.kind === "downloading")
-          return { label: `Downloading speech model (${current.size})…`, icon: "download" };
+          return { label: `Downloading ${current.what}…`, icon: "download" };
         if (current?.kind === "transcribing")
           return { label: "Transcribing…", icon: "pencil-line" };
         if (current?.kind !== "dictating") return undefined;
@@ -343,11 +375,25 @@ export default Plugin.define({
             model: found,
             name: model,
             size: found ? "" : await modelSize(model),
+            platform: process.platform,
           };
         } catch (err) {
           const error = err instanceof Error ? err.message : String(err);
-          return { whisper: false, model: false, name: "", size: "", error };
+          return {
+            whisper: false,
+            model: false,
+            name: "",
+            size: "",
+            platform: process.platform,
+            error,
+          };
         }
+      },
+
+      downloadRuntime: async () => {
+        const binary = await downloadRuntime();
+        log("info", `Installed the whisper.cpp runtime at ${binary}`);
+        return binary;
       },
 
       download: async (name) => {
