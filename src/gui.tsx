@@ -61,25 +61,6 @@ const formatElapsed = (ms: number) => {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 };
 
-// Desktop hides the real defect behind a generic IPC message on err.cause, and the
-// renderer log serializes nested objects shallowly ("[object Object]"), so flatten
-// the error chain into one string before logging it. Bounded depth keeps cycles safe.
-const dumpError = (err: unknown, depth = 6): string => {
-  const walk = (value: unknown, left: number): string => {
-    if (left <= 0 || value === null || typeof value !== "object") return String(value);
-    if (value instanceof Error) {
-      const cause = (value as Error & { cause?: unknown }).cause;
-      const inner = cause === undefined ? "" : ` | cause: ${walk(cause, left - 1)}`;
-      return `${value.name}: ${value.message}${inner}`;
-    }
-    const entries = Object.entries(value as Record<string, unknown>).map(
-      ([key, item]) => `${key}=${walk(item, left - 1)}`,
-    );
-    return `{${entries.join(", ")}}`;
-  };
-  return walk(err, depth);
-};
-
 type Status =
   | { kind: "dictating"; elapsed: number; heard: boolean }
   | { kind: "transcribing" }
@@ -371,11 +352,6 @@ export default Plugin.define({
       try {
         const { model, language } = settings();
         text = await whisper.transcribe({ wav: await current.stop(), model, language });
-      } catch (err) {
-        // The server log only sees calls that arrive; a rejection here means the
-        // window-side or IPC side failed. renderer.log is the place to look.
-        console.error("[dictation] final pass failed", dumpError(err));
-        throw err;
       } finally {
         setStatus(undefined);
       }
@@ -423,7 +399,6 @@ export default Plugin.define({
       try {
         await (recording ? finish(recording) : start(hold));
       } catch (err) {
-        console.error("[dictation] dictation failed", dumpError(err));
         discard();
         notify({ title: err instanceof Error ? err.message : String(err), variant: "error" });
       } finally {
@@ -535,10 +510,6 @@ export default Plugin.define({
             title: "Choose the folder with your whisper models",
           });
         } catch (err) {
-          // Desktop wraps handler failures in a generic message and hides the real
-          // defect on err.cause; renderer console lines land in the app's
-          // renderer.log, so dump the whole chain there before guiding the user.
-          console.error("[dictation] folder picker failed", dumpError(err));
           notify({
             title: "Could not pick a model folder",
             description: `${err instanceof Error ? err.message : String(err)}. You can type the model file path in the field instead.`,
@@ -552,7 +523,6 @@ export default Plugin.define({
           // the files rather than being read back out of one of their paths.
           return { folder, files: await whisper.listModels(folder) };
         } catch (err) {
-          console.error("[dictation] model folder listing failed", dumpError(err));
           notify({
             title: "Could not list the folder",
             // The usual cause right after an update: the window already runs the new
@@ -614,8 +584,6 @@ export default Plugin.define({
   },
 
   main(ctx) {
-    const log = (level: "debug" | "info", message: string) =>
-      ctx.log.write(level, `[dictation] ${message}`);
     let downloading: Promise<void> | undefined;
 
     // The whisper-cli transcription path, with resolved inputs. Shared by the
@@ -624,35 +592,21 @@ export default Plugin.define({
     const transcribeViaCli = async (
       wav: Uint8Array,
       resolved: { modelFile: string; binary: string; language: string },
-      what: string,
     ) => {
-      const started = Date.now();
-      const text = await transcribe(wav, {
+      return transcribe(wav, {
         binary: resolved.binary,
         model: resolved.modelFile,
         language: resolved.language,
       });
-      log("info", `Transcribed ${what}: ${wav.length} bytes in ${Date.now() - started} ms`);
-      return text;
     };
 
     // The final pass always runs whisper-cli (never the resident server):
-    // resolve the settings names to files, then hand off. `what` labels the
-    // debug log line.
-    const runTranscribe = async (
-      wav: Uint8Array,
-      model: string,
-      language: string,
-      what: string,
-    ) => {
+    // resolve the settings names to files, then hand off.
+    const runTranscribe = async (wav: Uint8Array, model: string, language: string) => {
       const modelFile = findModel(resolveModel(model));
       const binary = findWhisper();
       if (!modelFile || !binary) throw new Error("Speech model or whisper-cli missing");
-      return transcribeViaCli(
-        wav,
-        { modelFile, binary, language: resolveLanguage(language) },
-        what,
-      );
+      return transcribeViaCli(wav, { modelFile, binary, language: resolveLanguage(language) });
     };
 
     ctx.provide(DictationIpc, {
@@ -684,11 +638,7 @@ export default Plugin.define({
         }
       },
 
-      downloadRuntime: async () => {
-        const binary = await downloadRuntime();
-        log("info", `Installed the whisper.cpp runtime at ${binary}`);
-        return binary;
-      },
+      downloadRuntime: async () => downloadRuntime(),
 
       listModels: async (dir) => listModelFiles(dir),
 
@@ -698,13 +648,11 @@ export default Plugin.define({
         // nothing to download for it. check() already errors before ready()
         // could offer a download, so this is a guard against a direct call.
         if (isModelPath(model)) throw new Error(`Cannot download a local model file: ${model}`);
-        downloading ??= downloadModel(model)
-          .then(() => log("info", `Downloaded model ${model}`))
-          .finally(() => (downloading = undefined));
+        downloading ??= downloadModel(model).finally(() => (downloading = undefined));
         await downloading;
       },
 
-      transcribe: async ({ wav, model, language }) => runTranscribe(wav, model, language, "final"),
+      transcribe: async ({ wav, model, language }) => runTranscribe(wav, model, language),
 
       // Live chunks prefer the resident whisper-server (the model stays
       // loaded across chunks); the final pass never takes this path. A server
@@ -721,27 +669,20 @@ export default Plugin.define({
         const serverBinary = findWhisperServer();
         if (serverBinary !== undefined) {
           try {
-            const started = Date.now();
             await ensureChunkServer({
               binary: serverBinary,
               model: modelFile,
               language: resolvedLanguage,
               threads: whisperThreads(),
             });
-            const text = await transcribeChunkServer(wav);
-            // Info level so opencode.log records which path served the chunk and
-            // how long it took: the first chunk of a session includes the server
-            // start + model load, later ones are inference only.
-            log("info", `chunk via server in ${Date.now() - started} ms`);
-            return text;
-          } catch (err) {
+            return await transcribeChunkServer(wav);
+          } catch {
             // No stopServer() here on purpose: it would clear the poison and
             // make every later chunk retry (and stall on) a broken server.
-            const reason = err instanceof Error ? err.message : String(err);
-            log("info", `chunk via cli (${reason})`);
+            // The chunk simply falls through to the CLI path below.
           }
         }
-        return transcribeViaCli(wav, { modelFile, binary, language: resolvedLanguage }, "chunk");
+        return transcribeViaCli(wav, { modelFile, binary, language: resolvedLanguage });
       },
 
       // Warm-up for a live session: the window fires this and ignores the

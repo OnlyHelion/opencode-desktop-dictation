@@ -128,8 +128,7 @@ export async function record(): Promise<Recording> {
       try {
         const audio = await context.decodeAudioData(encoded);
         return encodeWav(audio.getChannelData(0));
-      } catch (err) {
-        console.error("[dictation] could not decode the recording", err);
+      } catch {
         return encodeWav(new Float32Array(0));
       } finally {
         await context.close();
