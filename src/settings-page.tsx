@@ -1,4 +1,4 @@
-import { createSignal, type Accessor, type JSX } from "solid-js";
+import { Show, createSignal, type Accessor, type JSX } from "solid-js";
 import type { Persisted, System, Ui } from "@opencode/plugin/gui";
 import {
   DEFAULT_LANGUAGE,
@@ -88,6 +88,75 @@ function TextRow(props: {
   );
 }
 
+// Presets for the Model dropdown, CPU-friendly sizes. Anything else still works via Custom…:
+// the saved value is free text, the dropdown is just a convenience.
+const MODEL_PRESETS = [
+  { value: "tiny.en", label: "tiny.en (75 MB)" },
+  { value: "base.en", label: "base.en (141 MB)" },
+  { value: "small.en", label: "small.en (465 MB)" },
+  { value: "large-v3-turbo-q5_0", label: "large-v3-turbo-q5_0 (547 MB)" },
+  { value: "medium.en", label: "medium.en (1.5 GB)" },
+];
+// Not a valid whisper model name (isModel rejects the ellipsis), so it can never collide.
+const CUSTOM = "Custom…";
+
+// Preset dropdown plus a free-text field: shown when Custom… is picked or when the saved
+// value is not one of the presets, so an existing custom name never disappears from view.
+function ModelRow(props: {
+  ui: Ui;
+  value: string;
+  save: (value: string) => void;
+  description: JSX.Element;
+}) {
+  const [custom, setCustom] = createSignal(
+    !MODEL_PRESETS.some((preset) => preset.value === props.value),
+  );
+  const [draft, setDraft] = createSignal(props.value);
+  const valid = () => draft() !== "" && isModel(draft());
+  const saveDraft = () => {
+    if (valid()) props.save(draft());
+  };
+  return (
+    <Row title="Model" description={props.description}>
+      <div style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
+        <props.ui.Menu
+          trigger="button"
+          label={custom() ? CUSTOM : props.value}
+          items={[
+            ...MODEL_PRESETS.map((preset) => ({
+              label: preset.label,
+              onSelect: () => {
+                setCustom(false);
+                props.save(preset.value);
+              },
+            })),
+            { type: "separator" },
+            { label: CUSTOM, onSelect: () => setCustom(true) },
+          ]}
+        />
+        <Show when={custom()}>
+          <div style={{ display: "flex", "align-items": "center", gap: "8px" }}>
+            {/* The host's field fills its parent, which would push the button out of the row. */}
+            <div style={{ width: "200px" }}>
+              <props.ui.TextInput
+                label="Model name"
+                value={draft()}
+                placeholder={DEFAULT_MODEL}
+                onInput={setDraft}
+                onSubmit={saveDraft}
+                invalid={!valid()}
+              />
+            </div>
+            <props.ui.Button variant="neutral" disabled={!valid()} onClick={saveDraft}>
+              Apply
+            </props.ui.Button>
+          </div>
+        </Show>
+      </div>
+    </Row>
+  );
+}
+
 export function SettingsView(props: Props) {
   const value = () => props.settings.value;
   const set = <K extends keyof Settings>(key: K, next: Settings[K]) =>
@@ -143,16 +212,13 @@ export function SettingsView(props: Props) {
         save={(next) => set("language", next || DEFAULT_LANGUAGE)}
         description="A whisper language code such as en or fr, or auto to detect it (adds a short delay)."
       />
-      <TextRow
+      <ModelRow
         ui={props.ui}
-        title="Model"
         value={value().model}
-        placeholder={DEFAULT_MODEL}
-        valid={isModel}
-        save={(next) => set("model", next || DEFAULT_MODEL)}
+        save={(next) => set("model", next)}
         description={
           <>
-            Any whisper.cpp model from{" "}
+            A preset, or Custom… for any whisper.cpp model from{" "}
             <a
               href={MODELS_URL}
               onClick={(event) => {
@@ -162,7 +228,8 @@ export function SettingsView(props: Props) {
             >
               Hugging Face
             </a>
-            , named without ggml- and .bin. Downloads on first use.
+            , named without ggml- and .bin. Downloads on first use. small.en is the speed/accuracy
+            sweet spot on CPU.
           </>
         }
       />
