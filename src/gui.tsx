@@ -530,7 +530,9 @@ export default Plugin.define({
           console.error("[dictation] model folder listing failed", dumpError(err));
           notify({
             title: "Could not list the folder",
-            description: err instanceof Error ? err.message : String(err),
+            // The usual cause right after an update: the window already runs the new
+            // bundle while the server-side plugin still serves the old method set.
+            description: `${err instanceof Error ? err.message : String(err)}. Restart Desktop if this persists.`,
             variant: "error",
           });
           return [];
