@@ -203,14 +203,14 @@ function ModelRow(props: {
       >
         {/* The top control row: the preset select, then the compact Browse… button. */}
         <div class="flex items-center" style={{ gap: "6px" }}>
-          {/* The host's Select sizes itself to its label, so the chevron slides back
-              and forth with the saved value's length. Scoped CSS pins the control to
-              the column's full width, so the chevron never moves between states and
-              always sits at the same spot, next to Browse…. */}
-          <div class="min-w-0 flex-1 dictation-model-select-wrap">
-            <style>
-              {`.dictation-model-select-wrap > *, .dictation-model-select-wrap button { width: 100% !important; }`}
-            </style>
+          {/* The host's Select sizes itself to its label (settings CSS:
+              select-v2-root { width: fit-content }), so stretching it was the wrong
+              lever and the chevron kept sliding with the saved value's length.
+              Right-anchoring instead locks the chevron: the wrapper is a
+              right-aligned flex row, so the Select's right edge - and with it the
+              chevron - sits at the same spot next to Browse… in every state, and a
+              longer model name grows the control leftward. */}
+          <div class="min-w-0 flex-1 flex justify-end">
             <Show
               when={Select !== undefined}
               fallback={
