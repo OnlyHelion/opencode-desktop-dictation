@@ -9,14 +9,7 @@ import {
 } from "solid-js";
 import type { Persisted, System, Ui } from "@opencode/plugin/gui";
 import { type BrowsedFolder, displayName, folderBaseName, pickConfirmation } from "./model-row.ts";
-import {
-  DEFAULT_LANGUAGE,
-  DEFAULT_MODEL,
-  MODELS_URL,
-  type Settings,
-  isLanguage,
-  isModelSetting,
-} from "./settings.ts";
+import { DEFAULT_LANGUAGE, MODELS_URL, type Settings, isLanguage } from "./settings.ts";
 import { formatSize, type ModelFile } from "./whisper.ts";
 
 type Props = {
@@ -105,8 +98,8 @@ function TextRow(props: {
   );
 }
 
-// Presets for the Model dropdown, CPU-friendly sizes. Anything else still works via Custom…:
-// the saved value is free text, the dropdown is just a convenience.
+// Presets for the Model dropdown, CPU-friendly sizes. Anything else arrives as a .bin
+// file picked with Browse…; a name outside both is a one-line addition here on request.
 const MODEL_PRESETS = [
   { value: "tiny.en", label: "tiny.en (75 MB)" },
   { value: "base.en", label: "base.en (141 MB)" },
@@ -114,8 +107,6 @@ const MODEL_PRESETS = [
   { value: "large-v3-turbo-q5_0", label: "large-v3-turbo-q5_0 (547 MB)" },
   { value: "medium.en", label: "medium.en (1.5 GB)" },
 ];
-// Not a valid whisper model name (isModel rejects the ellipsis), so it can never collide.
-const CUSTOM = "Custom…";
 
 // The chevron field with a checkmarked list (ui.Select) ships in newer Desktop runtimes than
 // the SDK types this repo compiles against (2.2.5 has no Select). The runtime ui object comes
@@ -128,9 +119,8 @@ type UiSelectProps = {
   placeholder?: string;
 };
 
-// Preset dropdown plus a free-text field: shown when Custom… is picked or when the saved
-// value is not one of the presets, so an existing custom name never disappears from view.
-// A saved value may also be an absolute path to a .bin file (via Browse…).
+// The preset dropdown plus the transient folder panel. A saved value may be a preset
+// name or an absolute path to a .bin file (via Browse…); either shows in the control.
 //
 // The layout is variant C of prototype-model-row.html ("Aligned master-detail"): a
 // fixed-width control column with a top row (preset select + compact Browse…) and,
@@ -148,28 +138,16 @@ function ModelRow(props: {
   browse?: () => Promise<BrowsedFolder | undefined>;
   notify?: (title: string, description?: string) => void;
 }) {
-  const [custom, setCustom] = createSignal(
-    !MODEL_PRESETS.some((preset) => preset.value === props.value),
-  );
-  const [draft, setDraft] = createSignal(props.value);
   // The folder Browse… last confirmed, with the .bin files inside it, drawn as the
   // panel under the controls. This is transient UI, not saved state: the panel
   // renders only while this is set. Dismissing it (Escape or a click outside) or
   // picking a file clears it, and the row returns to its pre-Browse appearance -
-  // the select and the Custom… field are untouched by the panel either way.
+  // the select is untouched by the panel either way.
   const [folder, setFolder] = createSignal<BrowsedFolder | undefined>(undefined);
   // What the last pick applied, as a note beside the field. A pick with no visible
   // effect is indistinguishable from a click that never landed, which is what made
   // the old floating list look broken even when it worked.
   const [picked, setPicked] = createSignal<string | undefined>(undefined);
-  // Names and picked paths are both valid here; the dialog only ever returns paths.
-  const valid = () => draft() !== "" && isModelSetting(draft());
-  // The field follows the saved value whenever that value changes: a pick, a
-  // preset or a save from another window. It deliberately reads nothing of the
-  // draft, so typing cannot re-trigger it and fight the user's keystrokes.
-  createEffect(() => {
-    setDraft(props.value);
-  });
   // The panel's own node and the Browse… wrapper, for the outside-click test below.
   let panelEl: HTMLDivElement | undefined;
   let browseEl: HTMLSpanElement | undefined;
@@ -200,17 +178,6 @@ function ModelRow(props: {
       document.removeEventListener("pointerdown", onPointerDown);
     });
   });
-  const saveDraft = () => {
-    if (!valid()) return;
-    props.save(draft());
-    props.notify?.("Model changed", displayName(draft()));
-    // A typed name is no longer the file that was picked.
-    setPicked(undefined);
-  };
-  const editDraft = (next: string) => {
-    setDraft(next);
-    setPicked(undefined);
-  };
   const browse = async () => {
     const browsed = await props.browse?.();
     // Cancelling the folder dialog changes nothing: the panel, if open, stays as it was.
@@ -225,18 +192,12 @@ function ModelRow(props: {
   // a stacked panel. The highlight and check re-apply to the saved file's row
   // whenever the panel is shown again, because they compare against props.value.
   const pickFile = (file: ModelFile) => {
-    setDraft(file.path);
     props.save(file.path);
     setPicked(pickConfirmation(file));
     props.notify?.("Model changed", displayName(file.path));
     setFolder(undefined);
   };
   const pick = (next: string) => {
-    if (next === CUSTOM) {
-      setCustom(true);
-      return;
-    }
-    setCustom(false);
     props.save(next);
     props.notify?.("Model changed", displayName(next));
     setPicked(undefined);
@@ -251,12 +212,8 @@ function ModelRow(props: {
   // preset is selected.
   const options = () =>
     savedIsPreset()
-      ? [...MODEL_PRESETS, { value: CUSTOM, label: CUSTOM }]
-      : [
-          ...MODEL_PRESETS,
-          { value: props.value, label: displayName(props.value) },
-          { value: CUSTOM, label: CUSTOM },
-        ];
+      ? [...MODEL_PRESETS]
+      : [...MODEL_PRESETS, { value: props.value, label: displayName(props.value) }];
   const Select = (props.ui as Ui & { Select?: (select: UiSelectProps) => JSX.Element }).Select as
     | ((select: UiSelectProps) => JSX.Element)
     | undefined;
@@ -276,32 +233,29 @@ function ModelRow(props: {
       >
         {/* The top control row: the preset select, then the compact Browse… button. */}
         <div class="flex items-center" style={{ gap: "6px" }}>
-          <div class="min-w-0 flex-1">
+          {/* The host's Select sizes itself to its label, so the chevron slides back
+              and forth with the saved value's length. Scoped CSS pins the control to
+              the column's full width, so the chevron never moves between states and
+              always sits at the same spot, next to Browse…. */}
+          <div class="min-w-0 flex-1 dictation-model-select-wrap">
+            <style>
+              {`.dictation-model-select-wrap > *, .dictation-model-select-wrap button { width: 100% !important; }`}
+            </style>
             <Show
               when={Select !== undefined}
               fallback={
                 <props.ui.Menu
                   trigger="button"
-                  label={custom() ? CUSTOM : displayName(props.value)}
-                  items={[
-                    ...MODEL_PRESETS.map((preset) => ({
-                      label: preset.label,
-                      onSelect: () => pick(preset.value),
-                    })),
-                    { type: "separator" },
-                    { label: CUSTOM, onSelect: () => pick(CUSTOM) },
-                  ]}
+                  label={displayName(props.value)}
+                  items={MODEL_PRESETS.map((preset) => ({
+                    label: preset.label,
+                    onSelect: () => pick(preset.value),
+                  }))}
                 />
               }
             >
               {Select !== undefined ? (
-                <Select
-                  label="Model"
-                  options={options()}
-                  value={custom() ? (savedIsPreset() ? CUSTOM : props.value) : props.value}
-                  onChange={pick}
-                  placeholder={CUSTOM}
-                />
+                <Select label="Model" options={options()} value={props.value} onChange={pick} />
               ) : (
                 <span />
               )}
@@ -323,27 +277,6 @@ function ModelRow(props: {
             </span>
           </Show>
         </div>
-        {/* The Custom… typed-name row sits directly under the control row, ABOVE the
-            transient panel: a field dangling below an open panel read as an orphan,
-            and the prototype keeps everything above the folder section. */}
-        <Show when={custom()}>
-          <div style={{ display: "flex", "align-items": "center", gap: "8px" }}>
-            {/* The host's field fills its parent, which would push the button out of the row. */}
-            <div style={{ width: "200px" }}>
-              <props.ui.TextInput
-                label="Model name"
-                value={draft()}
-                placeholder={DEFAULT_MODEL}
-                onInput={editDraft}
-                onSubmit={saveDraft}
-                invalid={!valid()}
-              />
-            </div>
-            <props.ui.Button variant="neutral" disabled={!valid()} onClick={saveDraft}>
-              Apply
-            </props.ui.Button>
-          </div>
-        </Show>
         {/* The folder panel. Every file is a full-width row - name left, size right -
             with no overlay between the user and the handler: the host's file dialog
             refuses .bin files by size, and its floating menu did not deliver a click
@@ -542,7 +475,7 @@ export function SettingsView(props: Props) {
         notify={props.notify}
         description={
           <>
-            A preset, or Custom… for any whisper.cpp model from{" "}
+            A preset - downloaded on first use from{" "}
             <a
               href={MODELS_URL}
               onClick={(event) => {
@@ -551,9 +484,8 @@ export function SettingsView(props: Props) {
               }}
             >
               Hugging Face
-            </a>
-            , named without ggml- and .bin. Downloads on first use. small.en is the speed/accuracy
-            sweet spot on CPU.
+            </a>{" "}
+            - or a .bin file picked with Browse…. small.en is the speed/accuracy sweet spot on CPU.
           </>
         }
       />
