@@ -21,7 +21,13 @@ import {
   transcribeChunkServer,
 } from "./server.ts";
 import { SettingsView } from "./settings-page.tsx";
-import { DEFAULT_SETTINGS, Settings, resolveLanguage, resolveModel } from "./settings.ts";
+import {
+  DEFAULT_SETTINGS,
+  Settings,
+  isModelPath,
+  resolveLanguage,
+  resolveModel,
+} from "./settings.ts";
 import {
   downloadModel,
   downloadRuntime,
@@ -451,6 +457,31 @@ export default Plugin.define({
       window.removeEventListener("blur", onBlur);
     });
 
+    // The native open dialog behind the Model row's Browse button, returning
+    // the picked path (undefined when the user cancels). Hidden on web, where
+    // ctx.desktop does not exist. pick() rejects when the dialog cannot open:
+    // toast it like the other failures instead of rejecting into the click.
+    const browse = (() => {
+      // Captured in a local: ctx.desktop's narrowing does not survive the closure.
+      const desktop = ctx.desktop;
+      if (!desktop) return undefined;
+      return async (): Promise<string | undefined> => {
+        try {
+          const [file] = await desktop.pick({
+            extensions: ["bin"],
+            title: "Choose a whisper model file",
+          });
+          return file;
+        } catch (err) {
+          notify({
+            title: err instanceof Error ? err.message : String(err),
+            variant: "error",
+          });
+          return undefined;
+        }
+      };
+    })();
+
     ctx.add(SettingsPage, {
       id: "dictation",
       title: "Dictation",
@@ -469,6 +500,7 @@ export default Plugin.define({
           system={ctx.system}
           settings={ctx.stores.settings}
           keys={() => ctx.keybinds.keybind(recordCommand)}
+          browse={browse}
         />
       ),
     });
@@ -544,6 +576,10 @@ export default Plugin.define({
         try {
           const model = resolveModel(name);
           const found = findModel(model) !== undefined;
+          // A browsed path that no longer exists is a settings problem, not a
+          // missing download: name/size would offer a Hugging Face download of
+          // the wrong file, so report it as an error instead.
+          if (!found && isModelPath(model)) throw new Error(`Model file not found: ${model}`);
           return {
             whisper: findWhisper() !== undefined,
             model: found,
@@ -572,6 +608,10 @@ export default Plugin.define({
 
       download: async (name) => {
         const model = resolveModel(name);
+        // A browsed model is a local file, not a Hugging Face name: there is
+        // nothing to download for it. check() already errors before ready()
+        // could offer a download, so this is a guard against a direct call.
+        if (isModelPath(model)) throw new Error(`Cannot download a local model file: ${model}`);
         downloading ??= downloadModel(model)
           .then(() => log("info", `Downloaded model ${model}`))
           .finally(() => (downloading = undefined));

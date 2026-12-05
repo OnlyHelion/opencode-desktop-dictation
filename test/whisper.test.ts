@@ -7,7 +7,7 @@ import { Readable } from "node:stream";
 import test from "node:test";
 
 import { DEFAULT_MODEL, resolveLanguage, resolveModel } from "../src/settings.ts";
-import { formatSize, parseWhisperOutput, writeVerified } from "../src/whisper.ts";
+import { findModel, formatSize, parseWhisperOutput, writeVerified } from "../src/whisper.ts";
 
 test("strips whisper annotations and collapses whitespace", () => {
   assert.equal(
@@ -43,6 +43,18 @@ test("writes a download only when its size and sha256 match", async () => {
   await assert.rejects(writeVerified(Readable.from([tampered]), file, expected), /integrity/);
   const longer = Buffer.concat([data, data]);
   await assert.rejects(writeVerified(Readable.from([longer]), file, expected), /larger/);
+});
+
+test("findModel uses an absolute path as-is when the file exists", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dictation-test-"));
+  const file = path.join(dir, "ggml-custom.bin");
+  try {
+    fs.writeFileSync(file, "model bytes");
+    assert.equal(findModel(file), file);
+    assert.equal(findModel(path.join(dir, "missing.bin")), undefined);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("formats model sizes", () => {

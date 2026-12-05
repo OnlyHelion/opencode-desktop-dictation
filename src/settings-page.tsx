@@ -6,7 +6,7 @@ import {
   MODELS_URL,
   type Settings,
   isLanguage,
-  isModel,
+  isModelSetting,
 } from "./settings.ts";
 
 type Props = {
@@ -14,6 +14,10 @@ type Props = {
   system: System;
   settings: Persisted<Settings, Settings>;
   keys: Accessor<readonly string[]>;
+  // The native open dialog for the Model row's Browse button. Returns the
+  // picked absolute path, or undefined when the user cancels. Undefined on
+  // web (no ctx.desktop), where the Browse button is hidden.
+  browse?: () => Promise<string | undefined>;
 };
 
 // The markup of the host's settings screens, whose stylesheet gives the page its look. Desktop 2.2.5 has no
@@ -113,19 +117,30 @@ type UiSelectProps = {
 
 // Preset dropdown plus a free-text field: shown when Custom… is picked or when the saved
 // value is not one of the presets, so an existing custom name never disappears from view.
+// A saved value may also be an absolute path to a .bin file (via Browse…).
 function ModelRow(props: {
   ui: Ui;
   value: string;
   save: (value: string) => void;
   description: JSX.Element;
+  browse?: () => Promise<string | undefined>;
 }) {
   const [custom, setCustom] = createSignal(
     !MODEL_PRESETS.some((preset) => preset.value === props.value),
   );
   const [draft, setDraft] = createSignal(props.value);
-  const valid = () => draft() !== "" && isModel(draft());
+  // Names and picked paths are both valid here; the dialog only ever returns paths.
+  const valid = () => draft() !== "" && isModelSetting(draft());
   const saveDraft = () => {
     if (valid()) props.save(draft());
+  };
+  // Save the picked path at once and show it in the field, so the control never
+  // keeps pointing at the old value while the dialog result sits unsaved.
+  const browse = async () => {
+    const picked = await props.browse?.();
+    if (picked === undefined) return;
+    setDraft(picked);
+    props.save(picked);
   };
   const pick = (next: string) => {
     if (next === CUSTOM) {
@@ -197,6 +212,11 @@ function ModelRow(props: {
             <props.ui.Button variant="neutral" disabled={!valid()} onClick={saveDraft}>
               Apply
             </props.ui.Button>
+            <Show when={props.browse !== undefined}>
+              <props.ui.Button variant="neutral" onClick={() => void browse()}>
+                Browse…
+              </props.ui.Button>
+            </Show>
           </div>
         </Show>
       </div>
@@ -252,7 +272,7 @@ export function SettingsView(props: Props) {
       </Row>
       <Row
         title="Live dictation"
-        description="Transcribe while you speak. Text updates as you talk; the final pass cleans up."
+        description="The transcript updates as you talk, a final pass cleans it up"
       >
         <props.ui.Switch
           label="Live dictation"
@@ -274,6 +294,7 @@ export function SettingsView(props: Props) {
         ui={props.ui}
         value={value().model}
         save={(next) => set("model", next)}
+        browse={props.browse}
         description={
           <>
             A preset, or Custom… for any whisper.cpp model from{" "}
