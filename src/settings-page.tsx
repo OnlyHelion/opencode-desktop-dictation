@@ -100,6 +100,17 @@ const MODEL_PRESETS = [
 // Not a valid whisper model name (isModel rejects the ellipsis), so it can never collide.
 const CUSTOM = "Custom…";
 
+// The chevron field with a checkmarked list (ui.Select) ships in newer Desktop runtimes than
+// the SDK types this repo compiles against (2.2.5 has no Select). The runtime ui object comes
+// from the Desktop app, so feature-detect it and fall back to ui.Menu on older hosts.
+type UiSelectProps = {
+  options: { value: string; label: string }[];
+  value: string | undefined;
+  onChange: (value: string) => void;
+  label: string;
+  placeholder?: string;
+};
+
 // Preset dropdown plus a free-text field: shown when Custom… is picked or when the saved
 // value is not one of the presets, so an existing custom name never disappears from view.
 function ModelRow(props: {
@@ -116,24 +127,60 @@ function ModelRow(props: {
   const saveDraft = () => {
     if (valid()) props.save(draft());
   };
+  const pick = (next: string) => {
+    if (next === CUSTOM) {
+      setCustom(true);
+      return;
+    }
+    setCustom(false);
+    props.save(next);
+  };
+  const savedIsPreset = MODEL_PRESETS.some((preset) => preset.value === props.value);
+  // A saved name outside the presets becomes its own option in custom mode, so the control
+  // shows it instead of falling back to the placeholder.
+  const options = () =>
+    custom() && !savedIsPreset
+      ? [
+          ...MODEL_PRESETS,
+          { value: props.value, label: props.value },
+          { value: CUSTOM, label: CUSTOM },
+        ]
+      : [...MODEL_PRESETS, { value: CUSTOM, label: CUSTOM }];
+  const Select = (props.ui as Ui & { Select?: (select: UiSelectProps) => JSX.Element }).Select as
+    | ((select: UiSelectProps) => JSX.Element)
+    | undefined;
   return (
     <Row title="Model" description={props.description}>
       <div style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
-        <props.ui.Menu
-          trigger="button"
-          label={custom() ? CUSTOM : props.value}
-          items={[
-            ...MODEL_PRESETS.map((preset) => ({
-              label: preset.label,
-              onSelect: () => {
-                setCustom(false);
-                props.save(preset.value);
-              },
-            })),
-            { type: "separator" },
-            { label: CUSTOM, onSelect: () => setCustom(true) },
-          ]}
-        />
+        <Show
+          when={Select !== undefined}
+          fallback={
+            <props.ui.Menu
+              trigger="button"
+              label={custom() ? CUSTOM : props.value}
+              items={[
+                ...MODEL_PRESETS.map((preset) => ({
+                  label: preset.label,
+                  onSelect: () => pick(preset.value),
+                })),
+                { type: "separator" },
+                { label: CUSTOM, onSelect: () => pick(CUSTOM) },
+              ]}
+            />
+          }
+        >
+          {Select !== undefined ? (
+            <Select
+              label="Model"
+              options={options()}
+              value={custom() ? (savedIsPreset ? CUSTOM : props.value) : props.value}
+              onChange={pick}
+              placeholder={CUSTOM}
+            />
+          ) : (
+            <span />
+          )}
+        </Show>
         <Show when={custom()}>
           <div style={{ display: "flex", "align-items": "center", gap: "8px" }}>
             {/* The host's field fills its parent, which would push the button out of the row. */}
