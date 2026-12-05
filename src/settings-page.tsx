@@ -1,12 +1,4 @@
-import {
-  For,
-  Show,
-  createEffect,
-  createSignal,
-  onCleanup,
-  type Accessor,
-  type JSX,
-} from "solid-js";
+import { For, Show, createSignal, type Accessor, type JSX } from "solid-js";
 import type { Persisted, System, Ui } from "@opencode/plugin/gui";
 import { type BrowsedFolder, displayName, folderBaseName, pickConfirmation } from "./model-row.ts";
 import { DEFAULT_LANGUAGE, MODELS_URL, type Settings, isLanguage } from "./settings.ts";
@@ -48,9 +40,18 @@ function Layout(props: { title: string; description: string; children: JSX.Eleme
   );
 }
 
-function Row(props: { title: string; description: JSX.Element; children: JSX.Element }) {
+function Row(props: {
+  title: string;
+  description: JSX.Element;
+  children: JSX.Element;
+  // The host's row centers its copy column ("align-items: center"); "start" pins
+  // title + description to the row's top edge (host CSS: [data-align=start] ->
+  // align-items: flex-start), so a control column that grows - the folder panel -
+  // never drags the copy down with it.
+  align?: "start";
+}) {
   return (
-    <div data-component="settings-row">
+    <div data-component="settings-row" data-align={props.align}>
       <div data-slot="settings-row-copy">
         <div data-slot="settings-row-title">{props.title}</div>
         <div data-slot="settings-row-description">{props.description}</div>
@@ -124,9 +125,10 @@ type UiSelectProps = {
 //
 // The layout is variant C of prototype-model-row.html ("Aligned master-detail"): a
 // fixed-width control column with a top row (preset select + compact Browse…) and,
-// below it, the folder panel. The panel is transient: it renders only between Browse…
-// confirming a folder and the user dismissing it or picking a file. In every other
-// state the row looks exactly as it did before Browse… was ever clicked.
+// below it, the folder panel. The panel opens when Browse… confirms a folder and then
+// stays: picking a file saves, toasts and moves the check inside the open panel, and
+// nothing else closes it - not clicks outside, not Escape. It goes away when the row
+// unmounts, i.e. when the settings menu is left.
 function ModelRow(props: {
   ui: Ui;
   value: string;
@@ -139,45 +141,14 @@ function ModelRow(props: {
   notify?: (title: string, description?: string) => void;
 }) {
   // The folder Browse… last confirmed, with the .bin files inside it, drawn as the
-  // panel under the controls. This is transient UI, not saved state: the panel
-  // renders only while this is set. Dismissing it (Escape or a click outside) or
-  // picking a file clears it, and the row returns to its pre-Browse appearance -
-  // the select is untouched by the panel either way.
+  // panel under the controls. Not saved state, and not dismissible while mounted:
+  // the panel lives exactly as long as this row does, so leaving the settings menu
+  // closes it and returning opens the row clean again.
   const [folder, setFolder] = createSignal<BrowsedFolder | undefined>(undefined);
-  // What the last pick applied, as a note beside the field. A pick with no visible
+  // What the last pick applied, as a note under the panel. A pick with no visible
   // effect is indistinguishable from a click that never landed, which is what made
   // the old floating list look broken even when it worked.
   const [picked, setPicked] = createSignal<string | undefined>(undefined);
-  // The panel's own node and the Browse… wrapper, for the outside-click test below.
-  let panelEl: HTMLDivElement | undefined;
-  let browseEl: HTMLSpanElement | undefined;
-  // The panel is transient: while it is open, document-level listeners dismiss it
-  // on Escape or on a click outside the panel. The effect re-runs when the panel
-  // opens or closes and its onCleanup removes both listeners - so they only ever
-  // exist while the panel is open, and are always removed when the row unmounts.
-  // Escape is the only key intercepted, and it dismisses even from a focused input;
-  // every other keystroke - including typing in the Custom… field - is left alone.
-  createEffect(() => {
-    if (folder() === undefined) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setFolder(undefined);
-    };
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target;
-      if (!(target instanceof Node)) return;
-      // Clicks inside the panel or on Browse… itself do not dismiss: Browse… re-runs
-      // the folder dialog, a cancelled dialog must leave the panel exactly as it was,
-      // and a confirmed folder refreshes the panel's contents in place.
-      if (panelEl?.contains(target) || browseEl?.contains(target)) return;
-      setFolder(undefined);
-    };
-    document.addEventListener("keydown", onKeyDown);
-    document.addEventListener("pointerdown", onPointerDown);
-    onCleanup(() => {
-      document.removeEventListener("keydown", onKeyDown);
-      document.removeEventListener("pointerdown", onPointerDown);
-    });
-  });
   const browse = async () => {
     const browsed = await props.browse?.();
     // Cancelling the folder dialog changes nothing: the panel, if open, stays as it was.
@@ -186,16 +157,15 @@ function ModelRow(props: {
     setFolder(browsed);
   };
   // Save a picked model path at once and say so, so the control never keeps
-  // pointing at the old value while the pick sits unsaved. The panel then closes:
-  // the toast and the select's label - which shows the saved value via displayName -
-  // are the confirmation, and the row returns to its clean state instead of keeping
-  // a stacked panel. The highlight and check re-apply to the saved file's row
-  // whenever the panel is shown again, because they compare against props.value.
+  // pointing at the old value while the pick sits unsaved. The panel stays open:
+  // the toast, the select's label (which shows the saved value via displayName) and
+  // the check moving onto the picked row are the confirmation, and keeping the panel
+  // open makes the next pick a single click. The check and tint compare against
+  // props.value, so they follow the save immediately, in place.
   const pickFile = (file: ModelFile) => {
     props.save(file.path);
     setPicked(pickConfirmation(file));
     props.notify?.("Model changed", displayName(file.path));
-    setFolder(undefined);
   };
   const pick = (next: string) => {
     props.save(next);
@@ -218,7 +188,7 @@ function ModelRow(props: {
     | ((select: UiSelectProps) => JSX.Element)
     | undefined;
   return (
-    <Row title="Model" description={props.description}>
+    <Row title="Model" description={props.description} align="start">
       {/* Variant C's fixed-width control column. The host's control slot is
           right-aligned and goes full width under 640px, so the column also caps
           itself at the slot's width. */}
@@ -261,16 +231,11 @@ function ModelRow(props: {
               )}
             </Show>
           </div>
-          {/* Hidden on web, where there is no folder dialog. The wrapper is what the
-              outside-click test spares (browseEl above): clicking Browse… while the
-              panel is open re-runs the dialog instead of dismissing the panel. */}
+          {/* Hidden on web, where there is no folder dialog. Clicking Browse… while
+              the panel is open re-runs the folder dialog: a confirmed folder
+              refreshes the panel in place, a cancelled one leaves it as it was. */}
           <Show when={props.browse !== undefined}>
-            <span
-              ref={(el) => {
-                browseEl = el;
-              }}
-              class="flex shrink-0"
-            >
+            <span class="flex shrink-0">
               <props.ui.Button variant="neutral" onClick={() => void browse()}>
                 Browse…
               </props.ui.Button>
@@ -286,13 +251,7 @@ function ModelRow(props: {
             from the host's global button reset. */}
         <Show when={folder()}>
           {(browsed) => (
-            <div
-              ref={(el) => {
-                panelEl = el;
-              }}
-              class="rounded-lg border border-v2-border-border-muted"
-              style={{ padding: "6px" }}
-            >
+            <div class="rounded-lg border border-v2-border-border-muted" style={{ padding: "6px" }}>
               <div
                 class="text-11-regular text-v2-text-text-muted uppercase"
                 style={{ "letter-spacing": "0.08em", "font-weight": 600, padding: "4px 8px 2px" }}
@@ -327,8 +286,8 @@ function ModelRow(props: {
                 <For each={browsed().files}>
                   {(file) => {
                     // Recomputed from props.value, so the highlight and check follow
-                    // saves from anywhere; they are simply not visible while the
-                    // panel is closed, which is the point of a transient panel.
+                    // saves from anywhere, including a pick made in this very panel:
+                    // the check moves onto the picked row the moment it is saved.
                     const current = () => file.path === props.value;
                     return (
                       <button
