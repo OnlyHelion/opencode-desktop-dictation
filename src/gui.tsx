@@ -473,8 +473,17 @@ export default Plugin.define({
           });
           return file;
         } catch (err) {
+          // Desktop wraps handler failures in a generic message and hides the real
+          // defect on err.cause; renderer console lines land in the app's
+          // renderer.log, so dump the whole error there before guiding the user.
+          console.error(
+            "[dictation] model picker failed",
+            err,
+            err instanceof Error ? err.cause : undefined,
+          );
           notify({
-            title: err instanceof Error ? err.message : String(err),
+            title: "Could not pick a model file",
+            description: `${err instanceof Error ? err.message : String(err)}. You can type the model file path in the field instead.`,
             variant: "error",
           });
           return undefined;
