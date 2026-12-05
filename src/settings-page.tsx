@@ -323,6 +323,27 @@ function ModelRow(props: {
             </span>
           </Show>
         </div>
+        {/* The Custom… typed-name row sits directly under the control row, ABOVE the
+            transient panel: a field dangling below an open panel read as an orphan,
+            and the prototype keeps everything above the folder section. */}
+        <Show when={custom()}>
+          <div style={{ display: "flex", "align-items": "center", gap: "8px" }}>
+            {/* The host's field fills its parent, which would push the button out of the row. */}
+            <div style={{ width: "200px" }}>
+              <props.ui.TextInput
+                label="Model name"
+                value={draft()}
+                placeholder={DEFAULT_MODEL}
+                onInput={editDraft}
+                onSubmit={saveDraft}
+                invalid={!valid()}
+              />
+            </div>
+            <props.ui.Button variant="neutral" disabled={!valid()} onClick={saveDraft}>
+              Apply
+            </props.ui.Button>
+          </div>
+        </Show>
         {/* The folder panel. Every file is a full-width row - name left, size right -
             with no overlay between the user and the handler: the host's file dialog
             refuses .bin files by size, and its floating menu did not deliver a click
@@ -434,30 +455,13 @@ function ModelRow(props: {
             </div>
           )}
         </Show>
-        {/* The Custom… typed-name row: a name that is not a preset, saved on Enter
-            or Apply, so a half-typed model name never triggers a download. */}
-        <Show when={custom()}>
-          <div style={{ display: "flex", "align-items": "center", gap: "8px" }}>
-            {/* The host's field fills its parent, which would push the button out of the row. */}
-            <div style={{ width: "200px" }}>
-              <props.ui.TextInput
-                label="Model name"
-                value={draft()}
-                placeholder={DEFAULT_MODEL}
-                onInput={editDraft}
-                onSubmit={saveDraft}
-                invalid={!valid()}
-              />
-            </div>
-            <props.ui.Button variant="neutral" disabled={!valid()} onClick={saveDraft}>
-              Apply
-            </props.ui.Button>
-          </div>
-        </Show>
         {/* The only proof a pick landed: the field alone can look unchanged when
-            the saved value already equals what was clicked. */}
+            the saved value already equals what was clicked. Right-aligned at the
+            column's edge, where the prototype's saved line sits. */}
         <Show when={picked() !== undefined}>
-          <span class="text-11-regular text-v2-text-text-muted">{picked()}</span>
+          <span class="text-11-regular text-v2-text-text-muted" style={{ "text-align": "right" }}>
+            {picked()}
+          </span>
         </Show>
       </div>
     </Row>
