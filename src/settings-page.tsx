@@ -121,9 +121,15 @@ const MODEL_PRESETS = [
   { value: "large-v3-turbo-q5_0", label: "large-v3-turbo-q5_0 (547 MB)" },
   { value: "medium.en", label: "medium.en (1.5 GB)" },
 ];
-// Not a valid whisper model name (isModel rejects the ellipsis), so it can never
-// collide with a real one. Picking it opens the typed-name field under the dropdown.
+// The value keeps the ellipsis so it can never collide with a real model name
+// (isModel rejects it); the label the user sees drops it. Picking the entry opens
+// the typed-name field under the dropdown.
 const CUSTOM = "Custom…";
+const CUSTOM_LABEL = "Custom";
+// Browse… and Apply are the two buttons of the control column's right edge; the host
+// sizes them to their text, which made them look mismatched stacked on each other. An
+// inline width beats the host's fit-content rule and keeps them identical.
+const EQUAL_BUTTON_WIDTH = { width: "72px" };
 
 // The chevron field with a checkmarked list (ui.Select) ships in newer Desktop runtimes than
 // the SDK types this repo compiles against (2.2.5 has no Select). The runtime ui object comes
@@ -134,6 +140,18 @@ type UiSelectProps = {
   onChange: (value: string) => void;
   label: string;
   placeholder?: string;
+};
+
+// The SDK types (2.2.5) do not declare style on Button, but the runtime spreads the
+// leftover props onto the native <button>, so an inline style reaches the element.
+// That is what gives Browse and Apply one identical width, beating the host's
+// fit-content rule for buttons in the settings dialog.
+type EqualWidthButtonProps = {
+  variant?: string;
+  disabled?: boolean;
+  onClick?: () => void;
+  style?: { width?: string };
+  children?: JSX.Element;
 };
 
 // The preset dropdown, the Custom… row it can open, and the transient folder panel.
@@ -233,15 +251,16 @@ function ModelRow(props: {
   // preset is selected.
   const options = () =>
     savedIsPreset()
-      ? [...MODEL_PRESETS, { value: CUSTOM, label: CUSTOM }]
+      ? [...MODEL_PRESETS, { value: CUSTOM, label: CUSTOM_LABEL }]
       : [
           ...MODEL_PRESETS,
           { value: props.value, label: clipLabel(displayName(props.value)) },
-          { value: CUSTOM, label: CUSTOM },
+          { value: CUSTOM, label: CUSTOM_LABEL },
         ];
   const Select = (props.ui as Ui & { Select?: (select: UiSelectProps) => JSX.Element }).Select as
     | ((select: UiSelectProps) => JSX.Element)
     | undefined;
+  const EqualButton = props.ui.Button as unknown as (button: EqualWidthButtonProps) => JSX.Element;
   return (
     <Row title="Model" description={props.description} align="start">
       {/* Variant C's fixed-width control column. The host's control slot is
@@ -283,13 +302,13 @@ function ModelRow(props: {
               fallback={
                 <props.ui.Menu
                   trigger="button"
-                  label={custom() ? CUSTOM : clipLabel(displayName(props.value))}
+                  label={custom() ? CUSTOM_LABEL : clipLabel(displayName(props.value))}
                   items={[
                     ...MODEL_PRESETS.map((preset) => ({
                       label: preset.label,
                       onSelect: () => pick(preset.value),
                     })),
-                    { label: CUSTOM, onSelect: () => pick(CUSTOM) },
+                    { label: CUSTOM_LABEL, onSelect: () => pick(CUSTOM) },
                   ]}
                 />
               }
@@ -311,9 +330,13 @@ function ModelRow(props: {
               refreshes the panel in place, a cancelled one leaves it as it was. */}
           <Show when={props.browse !== undefined}>
             <span class="flex justify-end">
-              <props.ui.Button variant="neutral" onClick={() => void browse()}>
-                Browse…
-              </props.ui.Button>
+              <EqualButton
+                variant="neutral"
+                style={EQUAL_BUTTON_WIDTH}
+                onClick={() => void browse()}
+              >
+                Browse
+              </EqualButton>
             </span>
           </Show>
           {/* The Custom… row: the typed name under the dropdown, Apply under Browse….
@@ -331,9 +354,14 @@ function ModelRow(props: {
                 invalid={!valid()}
               />
             </div>
-            <props.ui.Button variant="neutral" disabled={!valid()} onClick={saveDraft}>
+            <EqualButton
+              variant="neutral"
+              disabled={!valid()}
+              style={EQUAL_BUTTON_WIDTH}
+              onClick={saveDraft}
+            >
               Apply
-            </props.ui.Button>
+            </EqualButton>
           </Show>
         </div>
         {/* The folder panel. Every file is a full-width row - name left, size right -
@@ -528,7 +556,7 @@ export function SettingsView(props: Props) {
         notify={props.notify}
         description={
           <>
-            A preset - downloaded on first use from{" "}
+            A preset or Custom name (downloads on first use from{" "}
             <a
               href={MODELS_URL}
               onClick={(event) => {
@@ -537,9 +565,8 @@ export function SettingsView(props: Props) {
               }}
             >
               Hugging Face
-            </a>{" "}
-            - Custom… for any other model, or a .bin file picked with Browse…. small.en is the
-            speed/accuracy sweet spot on CPU.
+            </a>
+            ), or a .bin from a picked folder. small.en is the CPU sweet spot.
           </>
         }
       />
