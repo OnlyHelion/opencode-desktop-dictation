@@ -14,6 +14,12 @@ import {
 } from "@opencode/plugin/gui";
 import { dedupeChunk } from "./chunks.ts";
 import { type Chunk, type Recording, record } from "./recorder.ts";
+import {
+  ensureChunkServer,
+  findWhisperServer,
+  stopChunkServer as stopServer,
+  transcribeChunkServer,
+} from "./server.ts";
 import { SettingsView } from "./settings-page.tsx";
 import { DEFAULT_SETTINGS, Settings, resolveLanguage, resolveModel } from "./settings.ts";
 import {
@@ -23,6 +29,7 @@ import {
   findWhisper,
   modelSize,
   transcribe,
+  whisperThreads,
 } from "./whisper.ts";
 import { MAX_SECONDS } from "./wav.ts";
 
@@ -98,6 +105,14 @@ const DictationIpc = Ipc.define({
     transcribe: { input: TranscribeInput, output: Schema.String },
     // Live dictation: one overlapping chunk at a time, same shape as transcribe.
     transcribeChunk: { input: TranscribeInput, output: Schema.String },
+    // Resident whisper-server control for live chunks. Both return a boolean
+    // the window ignores: any failure just means chunks fall back to the CLI
+    // path, so dictation never breaks because of the server.
+    startChunkServer: {
+      input: Schema.Struct({ model: Schema.String, language: Schema.String }),
+      output: Schema.Boolean,
+    },
+    stopChunkServer: { output: Schema.Boolean },
   },
 });
 
@@ -160,6 +175,10 @@ export default Plugin.define({
       const session = live;
       live = undefined;
       if (session) session.done = true;
+      // Fire-and-forget (endLive stays synchronous): the final pass runs on
+      // the CLI path, and the next live session warms a fresh server. When no
+      // session was live this is a no-op on the main side.
+      void whisper.stopChunkServer().catch(() => {});
       return session;
     };
 
@@ -168,6 +187,9 @@ export default Plugin.define({
       // Drop queued/in-flight live work and every composer write with it.
       endLive();
       endRecording();
+      // Safety net for paths that never reached a live session; stopping a
+      // server that is not running is a no-op.
+      void whisper.stopChunkServer().catch(() => {});
     };
 
     onCleanup(discard);
@@ -294,6 +316,11 @@ export default Plugin.define({
         };
         live = session;
         liveTimer = setInterval(() => liveTick(session), LIVE_MS);
+        // Warm the resident whisper-server so its model load overlaps the
+        // first seconds of speech. Fire-and-forget: the result is ignored
+        // because chunks fall back to the CLI path when the server is not up.
+        const { model, language } = settings();
+        void whisper.startChunkServer({ model, language }).catch(() => {});
       }
     };
 
@@ -475,8 +502,27 @@ export default Plugin.define({
       ctx.log.write(level, `[dictation] ${message}`);
     let downloading: Promise<void> | undefined;
 
-    // Both the final pass and each live chunk run whisper-cli the same way;
-    // `what` only labels the debug log line.
+    // The whisper-cli transcription path, with resolved inputs. Shared by the
+    // final pass and by the live-chunk fallback (no server binary, or the
+    // server failed for this chunk), so resolution happens once per call.
+    const transcribeViaCli = async (
+      wav: Uint8Array,
+      resolved: { modelFile: string; binary: string; language: string },
+      what: string,
+    ) => {
+      const started = Date.now();
+      const text = await transcribe(wav, {
+        binary: resolved.binary,
+        model: resolved.modelFile,
+        language: resolved.language,
+      });
+      log("debug", `Transcribed ${what}: ${wav.length} bytes in ${Date.now() - started} ms`);
+      return text;
+    };
+
+    // The final pass always runs whisper-cli (never the resident server):
+    // resolve the settings names to files, then hand off. `what` labels the
+    // debug log line.
     const runTranscribe = async (
       wav: Uint8Array,
       model: string,
@@ -486,14 +532,11 @@ export default Plugin.define({
       const modelFile = findModel(resolveModel(model));
       const binary = findWhisper();
       if (!modelFile || !binary) throw new Error("Speech model or whisper-cli missing");
-      const started = Date.now();
-      const text = await transcribe(wav, {
-        binary,
-        model: modelFile,
-        language: resolveLanguage(language),
-      });
-      log("debug", `Transcribed ${what}: ${wav.length} bytes in ${Date.now() - started} ms`);
-      return text;
+      return transcribeViaCli(
+        wav,
+        { modelFile, binary, language: resolveLanguage(language) },
+        what,
+      );
     };
 
     ctx.provide(DictationIpc, {
@@ -537,8 +580,66 @@ export default Plugin.define({
 
       transcribe: async ({ wav, model, language }) => runTranscribe(wav, model, language, "final"),
 
-      transcribeChunk: async ({ wav, model, language }) =>
-        runTranscribe(wav, model, language, "chunk"),
+      // Live chunks prefer the resident whisper-server (the model stays
+      // loaded across chunks); the final pass never takes this path. A server
+      // failure drops this chunk to the CLI path, and the module stays poisoned
+      // for the rest of the session (server.ts already killed the slot), so
+      // later chunks go straight to CLI instead of stalling the queue on a
+      // retry. The window's endLive()/discard() stopChunkServer() resets it
+      // for the next session.
+      transcribeChunk: async ({ wav, model, language }) => {
+        const modelFile = findModel(resolveModel(model));
+        const binary = findWhisper();
+        if (!modelFile || !binary) throw new Error("Speech model or whisper-cli missing");
+        const resolvedLanguage = resolveLanguage(language);
+        const serverBinary = findWhisperServer();
+        if (serverBinary !== undefined) {
+          try {
+            await ensureChunkServer({
+              binary: serverBinary,
+              model: modelFile,
+              language: resolvedLanguage,
+              threads: whisperThreads(),
+            });
+            const text = await transcribeChunkServer(wav);
+            log("debug", "chunk via server");
+            return text;
+          } catch (err) {
+            // No stopServer() here on purpose: it would clear the poison and
+            // make every later chunk retry (and stall on) a broken server.
+            const reason = err instanceof Error ? err.message : String(err);
+            log("debug", `chunk via cli (${reason})`);
+          }
+        }
+        return transcribeViaCli(wav, { modelFile, binary, language: resolvedLanguage }, "chunk");
+      },
+
+      // Warm-up for a live session: the window fires this and ignores the
+      // result. false on any failure (no server binary, no model, invalid
+      // settings) just means chunks fall back to the CLI path - never throw.
+      startChunkServer: async ({ model, language }) => {
+        try {
+          const serverBinary = findWhisperServer();
+          const modelFile = findModel(resolveModel(model));
+          if (serverBinary === undefined || modelFile === undefined) return false;
+          await ensureChunkServer({
+            binary: serverBinary,
+            model: modelFile,
+            language: resolveLanguage(language),
+            threads: whisperThreads(),
+          });
+          return true;
+        } catch {
+          return false;
+        }
+      },
+
+      // Clears the slot and the poison flag; safe to call anytime, so it
+      // cannot throw and the window never needs the boolean it gets back.
+      stopChunkServer: () => {
+        stopServer();
+        return true;
+      },
     });
   },
 });
