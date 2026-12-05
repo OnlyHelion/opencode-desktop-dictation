@@ -1,12 +1,14 @@
-import { For, Show, createEffect, createSignal, type Accessor, type JSX } from "solid-js";
-import type { Persisted, System, Ui } from "@opencode/plugin/gui";
 import {
-  type BrowsedFolder,
-  displayName,
-  folderBaseName,
-  modelFileLabel,
-  pickConfirmation,
-} from "./model-row.ts";
+  For,
+  Show,
+  createEffect,
+  createSignal,
+  onCleanup,
+  type Accessor,
+  type JSX,
+} from "solid-js";
+import type { Persisted, System, Ui } from "@opencode/plugin/gui";
+import { type BrowsedFolder, displayName, folderBaseName, pickConfirmation } from "./model-row.ts";
 import {
   DEFAULT_LANGUAGE,
   DEFAULT_MODEL,
@@ -15,7 +17,7 @@ import {
   isLanguage,
   isModelSetting,
 } from "./settings.ts";
-import { type ModelFile } from "./whisper.ts";
+import { formatSize, type ModelFile } from "./whisper.ts";
 
 type Props = {
   ui: Ui;
@@ -129,6 +131,12 @@ type UiSelectProps = {
 // Preset dropdown plus a free-text field: shown when Custom… is picked or when the saved
 // value is not one of the presets, so an existing custom name never disappears from view.
 // A saved value may also be an absolute path to a .bin file (via Browse…).
+//
+// The layout is variant C of prototype-model-row.html ("Aligned master-detail"): a
+// fixed-width control column with a top row (preset select + compact Browse…) and,
+// below it, the folder panel. The panel is transient: it renders only between Browse…
+// confirming a folder and the user dismissing it or picking a file. In every other
+// state the row looks exactly as it did before Browse… was ever clicked.
 function ModelRow(props: {
   ui: Ui;
   value: string;
@@ -144,7 +152,11 @@ function ModelRow(props: {
     !MODEL_PRESETS.some((preset) => preset.value === props.value),
   );
   const [draft, setDraft] = createSignal(props.value);
-  // The last browsed folder and its .bin files, listed inline under the field.
+  // The folder Browse… last confirmed, with the .bin files inside it, drawn as the
+  // panel under the controls. This is transient UI, not saved state: the panel
+  // renders only while this is set. Dismissing it (Escape or a click outside) or
+  // picking a file clears it, and the row returns to its pre-Browse appearance -
+  // the select and the Custom… field are untouched by the panel either way.
   const [folder, setFolder] = createSignal<BrowsedFolder | undefined>(undefined);
   // What the last pick applied, as a note beside the field. A pick with no visible
   // effect is indistinguishable from a click that never landed, which is what made
@@ -157,6 +169,36 @@ function ModelRow(props: {
   // draft, so typing cannot re-trigger it and fight the user's keystrokes.
   createEffect(() => {
     setDraft(props.value);
+  });
+  // The panel's own node and the Browse… wrapper, for the outside-click test below.
+  let panelEl: HTMLDivElement | undefined;
+  let browseEl: HTMLSpanElement | undefined;
+  // The panel is transient: while it is open, document-level listeners dismiss it
+  // on Escape or on a click outside the panel. The effect re-runs when the panel
+  // opens or closes and its onCleanup removes both listeners - so they only ever
+  // exist while the panel is open, and are always removed when the row unmounts.
+  // Escape is the only key intercepted, and it dismisses even from a focused input;
+  // every other keystroke - including typing in the Custom… field - is left alone.
+  createEffect(() => {
+    if (folder() === undefined) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setFolder(undefined);
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      // Clicks inside the panel or on Browse… itself do not dismiss: Browse… re-runs
+      // the folder dialog, a cancelled dialog must leave the panel exactly as it was,
+      // and a confirmed folder refreshes the panel's contents in place.
+      if (panelEl?.contains(target) || browseEl?.contains(target)) return;
+      setFolder(undefined);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("pointerdown", onPointerDown);
+    onCleanup(() => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("pointerdown", onPointerDown);
+    });
   });
   const saveDraft = () => {
     if (!valid()) return;
@@ -171,16 +213,23 @@ function ModelRow(props: {
   };
   const browse = async () => {
     const browsed = await props.browse?.();
+    // Cancelling the folder dialog changes nothing: the panel, if open, stays as it was.
     if (browsed === undefined) return;
+    // A confirmed folder opens the panel, or refreshes it when it was already open.
     setFolder(browsed);
   };
   // Save a picked model path at once and say so, so the control never keeps
-  // pointing at the old value while the pick sits unsaved.
+  // pointing at the old value while the pick sits unsaved. The panel then closes:
+  // the toast and the select's label - which shows the saved value via displayName -
+  // are the confirmation, and the row returns to its clean state instead of keeping
+  // a stacked panel. The highlight and check re-apply to the saved file's row
+  // whenever the panel is shown again, because they compare against props.value.
   const pickFile = (file: ModelFile) => {
     setDraft(file.path);
     props.save(file.path);
     setPicked(pickConfirmation(file));
     props.notify?.("Model changed", displayName(file.path));
+    setFolder(undefined);
   };
   const pick = (next: string) => {
     if (next === CUSTOM) {
@@ -192,52 +241,201 @@ function ModelRow(props: {
     props.notify?.("Model changed", displayName(next));
     setPicked(undefined);
   };
-  const savedIsPreset = MODEL_PRESETS.some((preset) => preset.value === props.value);
-  // A saved name outside the presets becomes its own option in custom mode, so the control
-  // shows it instead of falling back to the placeholder.
+  // Derived on read, not captured once: the saved value can change while the row is
+  // mounted (a pick here, a save from another window), and everything below follows it.
+  const savedIsPreset = () => MODEL_PRESETS.some((preset) => preset.value === props.value);
+  // A saved name outside the presets - a typed custom name, or a path picked with
+  // Browse… - becomes its own option, so the control shows it (collapsed to the
+  // file name) instead of falling back to the placeholder. Deliberately not gated
+  // on custom mode: Browse… lives in the top row now and can save a path while a
+  // preset is selected.
   const options = () =>
-    custom() && !savedIsPreset
-      ? [
+    savedIsPreset()
+      ? [...MODEL_PRESETS, { value: CUSTOM, label: CUSTOM }]
+      : [
           ...MODEL_PRESETS,
           { value: props.value, label: displayName(props.value) },
           { value: CUSTOM, label: CUSTOM },
-        ]
-      : [...MODEL_PRESETS, { value: CUSTOM, label: CUSTOM }];
+        ];
   const Select = (props.ui as Ui & { Select?: (select: UiSelectProps) => JSX.Element }).Select as
     | ((select: UiSelectProps) => JSX.Element)
     | undefined;
   return (
     <Row title="Model" description={props.description}>
-      <div style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
-        <Show
-          when={Select !== undefined}
-          fallback={
-            <props.ui.Menu
-              trigger="button"
-              label={custom() ? CUSTOM : displayName(props.value)}
-              items={[
-                ...MODEL_PRESETS.map((preset) => ({
-                  label: preset.label,
-                  onSelect: () => pick(preset.value),
-                })),
-                { type: "separator" },
-                { label: CUSTOM, onSelect: () => pick(CUSTOM) },
-              ]}
-            />
-          }
-        >
-          {Select !== undefined ? (
-            <Select
-              label="Model"
-              options={options()}
-              value={custom() ? (savedIsPreset ? CUSTOM : props.value) : props.value}
-              onChange={pick}
-              placeholder={CUSTOM}
-            />
-          ) : (
-            <span />
+      {/* Variant C's fixed-width control column. The host's control slot is
+          right-aligned and goes full width under 640px, so the column also caps
+          itself at the slot's width. */}
+      <div
+        style={{
+          width: "330px",
+          "max-width": "100%",
+          display: "flex",
+          "flex-direction": "column",
+          gap: "10px",
+        }}
+      >
+        {/* The top control row: the preset select, then the compact Browse… button. */}
+        <div class="flex items-center" style={{ gap: "6px" }}>
+          <div class="min-w-0 flex-1">
+            <Show
+              when={Select !== undefined}
+              fallback={
+                <props.ui.Menu
+                  trigger="button"
+                  label={custom() ? CUSTOM : displayName(props.value)}
+                  items={[
+                    ...MODEL_PRESETS.map((preset) => ({
+                      label: preset.label,
+                      onSelect: () => pick(preset.value),
+                    })),
+                    { type: "separator" },
+                    { label: CUSTOM, onSelect: () => pick(CUSTOM) },
+                  ]}
+                />
+              }
+            >
+              {Select !== undefined ? (
+                <Select
+                  label="Model"
+                  options={options()}
+                  value={custom() ? (savedIsPreset() ? CUSTOM : props.value) : props.value}
+                  onChange={pick}
+                  placeholder={CUSTOM}
+                />
+              ) : (
+                <span />
+              )}
+            </Show>
+          </div>
+          {/* Hidden on web, where there is no folder dialog. The wrapper is what the
+              outside-click test spares (browseEl above): clicking Browse… while the
+              panel is open re-runs the dialog instead of dismissing the panel. */}
+          <Show when={props.browse !== undefined}>
+            <span
+              ref={(el) => {
+                browseEl = el;
+              }}
+              class="flex shrink-0"
+            >
+              <props.ui.Button variant="neutral" onClick={() => void browse()}>
+                Browse…
+              </props.ui.Button>
+            </span>
+          </Show>
+        </div>
+        {/* The folder panel. Every file is a full-width row - name left, size right -
+            with no overlay between the user and the handler: the host's file dialog
+            refuses .bin files by size, and its floating menu did not deliver a click
+            on this host. The row the setting already points at carries a subtle
+            accent tint and the app's check icon. The raw <button> takes the UA look
+            off itself (appearance, border, background) and inherits the page font
+            from the host's global button reset. */}
+        <Show when={folder()}>
+          {(browsed) => (
+            <div
+              ref={(el) => {
+                panelEl = el;
+              }}
+              class="rounded-lg border border-v2-border-border-muted"
+              style={{ padding: "6px" }}
+            >
+              <div
+                class="text-11-regular text-v2-text-text-muted uppercase"
+                style={{ "letter-spacing": "0.08em", "font-weight": 600, padding: "4px 8px 2px" }}
+              >
+                {`Models in ${folderBaseName(browsed().folder)}`}
+              </div>
+              {/* The full folder path, muted and ellipsized; the title attribute
+                  carries the whole path when the column is too narrow to show it. */}
+              <div
+                class="text-11-regular text-v2-text-text-muted"
+                title={browsed().folder}
+                style={{
+                  padding: "0 8px 6px",
+                  overflow: "hidden",
+                  "text-overflow": "ellipsis",
+                  "white-space": "nowrap",
+                }}
+              >
+                {browsed().folder}
+              </div>
+              <Show
+                when={browsed().files.length > 0}
+                fallback={
+                  <div
+                    class="text-11-regular text-v2-text-text-muted"
+                    style={{ padding: "4px 8px 6px" }}
+                  >
+                    No .bin files in that folder.
+                  </div>
+                }
+              >
+                <For each={browsed().files}>
+                  {(file) => {
+                    // Recomputed from props.value, so the highlight and check follow
+                    // saves from anywhere; they are simply not visible while the
+                    // panel is closed, which is the point of a transient panel.
+                    const current = () => file.path === props.value;
+                    return (
+                      <button
+                        type="button"
+                        class={
+                          current()
+                            ? "flex w-full items-center gap-2 rounded-md text-left text-v2-text-text-base"
+                            : "flex w-full items-center gap-2 rounded-md text-left text-v2-text-text-base bg-transparent hover:bg-v2-overlay-simple-overlay-hover"
+                        }
+                        style={{
+                          appearance: "none",
+                          border: "none",
+                          padding: "7px 8px",
+                          cursor: "pointer",
+                          // The saved row's subtle tint, mixed from the host's accent
+                          // token so it follows the theme. Non-current rows leave
+                          // `background` unset and take the hover class instead (an
+                          // inline background would beat the class on hover).
+                          ...(current()
+                            ? {
+                                background:
+                                  "color-mix(in srgb, var(--color-v2-text-text-accent) 14%, transparent)",
+                              }
+                            : {}),
+                        }}
+                        onClick={() => pickFile(file)}
+                      >
+                        {/* The check slot keeps every row's name aligned, saved row
+                            or not. */}
+                        <span class="flex shrink-0 items-center" style={{ width: "14px" }}>
+                          <Show when={current()}>
+                            <props.ui.Icon
+                              name="check"
+                              size="small"
+                              class="text-v2-state-fg-success"
+                            />
+                          </Show>
+                        </span>
+                        <span
+                          class="min-w-0 flex-1"
+                          style={{
+                            overflow: "hidden",
+                            "text-overflow": "ellipsis",
+                            "white-space": "nowrap",
+                          }}
+                        >
+                          {file.name}
+                        </span>
+                        <span class="text-11-regular text-v2-text-text-muted shrink-0 whitespace-nowrap">
+                          {formatSize(file.size)}
+                        </span>
+                      </button>
+                    );
+                  }}
+                </For>
+              </Show>
+            </div>
           )}
         </Show>
+        {/* The Custom… typed-name row: a name that is not a preset, saved on Enter
+            or Apply, so a half-typed model name never triggers a download. */}
         <Show when={custom()}>
           <div style={{ display: "flex", "align-items": "center", gap: "8px" }}>
             {/* The host's field fills its parent, which would push the button out of the row. */}
@@ -254,64 +452,12 @@ function ModelRow(props: {
             <props.ui.Button variant="neutral" disabled={!valid()} onClick={saveDraft}>
               Apply
             </props.ui.Button>
-            <Show when={props.browse !== undefined}>
-              <props.ui.Button variant="neutral" onClick={() => void browse()}>
-                Browse…
-              </props.ui.Button>
-            </Show>
           </div>
-          {/* The only proof a pick landed: the field alone can look unchanged when
-              the saved value already equals what was clicked. */}
-          <Show when={picked() !== undefined}>
-            <span class="text-11-regular text-v2-text-text-muted">{picked()}</span>
-          </Show>
-          {/* The .bin files of the last browsed folder, as inline rows. The host's
-              file dialog refuses them by size, and its floating menu did not deliver
-              a click on this host, so every file is a button of its own: no overlay
-              between the user and the handler, and the row the setting already
-              points at carries the app's check icon. */}
-          <Show when={folder()}>
-            {(browsed) => (
-              <div
-                style={{
-                  display: "flex",
-                  "flex-direction": "column",
-                  // Rows keep their own width: a stretched button would centre its
-                  // text, which reads as a label rather than as something to click.
-                  "align-items": "flex-start",
-                  gap: "6px",
-                  padding: "8px",
-                  border: "1px solid rgba(128, 128, 128, 0.3)",
-                  "border-radius": "8px",
-                }}
-              >
-                <span class="text-11-regular text-v2-text-text-muted">
-                  {`Models in ${folderBaseName(browsed().folder)}`}
-                </span>
-                <Show
-                  when={browsed().files.length > 0}
-                  fallback={
-                    <span class="text-11-regular text-v2-text-text-muted">
-                      No .bin files in that folder.
-                    </span>
-                  }
-                >
-                  <For each={browsed().files}>
-                    {(file) => (
-                      <props.ui.Button
-                        variant="neutral"
-                        size="small"
-                        icon={file.path === props.value ? "check" : undefined}
-                        onClick={() => pickFile(file)}
-                      >
-                        {modelFileLabel(file)}
-                      </props.ui.Button>
-                    )}
-                  </For>
-                </Show>
-              </div>
-            )}
-          </Show>
+        </Show>
+        {/* The only proof a pick landed: the field alone can look unchanged when
+            the saved value already equals what was clicked. */}
+        <Show when={picked() !== undefined}>
+          <span class="text-11-regular text-v2-text-text-muted">{picked()}</span>
         </Show>
       </div>
     </Row>
