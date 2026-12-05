@@ -6,6 +6,7 @@ export const MODELS_URL = "https://huggingface.co/ggerganov/whisper.cpp/tree/mai
 
 export const Settings = Schema.Struct({
   autoSend: Schema.Boolean,
+  liveDictation: Schema.Boolean,
   pushToTalk: Schema.Boolean,
   model: Schema.String,
   language: Schema.String,
@@ -14,6 +15,7 @@ export type Settings = typeof Settings.Type;
 
 export const DEFAULT_SETTINGS: Settings = {
   autoSend: false,
+  liveDictation: false,
   pushToTalk: false,
   model: DEFAULT_MODEL,
   language: DEFAULT_LANGUAGE,

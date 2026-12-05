@@ -41,5 +41,6 @@ Open **Settings → Dictation**.
 | ------------------ | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Push-to-talk       | Off        | Hold the shortcut while you talk, and let go to stop. Off: press once to start, once to stop.                                                                    |
 | Send automatically | Off        | Send the transcript as soon as it is ready.                                                                                                                      |
+| Live dictation     | Off        | Transcribe while you speak; text updates as you talk. The final pass cleans up boundaries.                                                                       |
 | Language           | `en`       | A whisper language code such as `fr`, or `auto` to detect it (adds a short delay).                                                                               |
 | Model              | `small.en` | Preset dropdown or Custom…: any [whisper.cpp model](https://huggingface.co/ggerganov/whisper.cpp/tree/main), without `ggml-` and `.bin`. Downloads on first use. |

@@ -250,6 +250,17 @@ export function SettingsView(props: Props) {
           onChange={(checked) => set("autoSend", checked)}
         />
       </Row>
+      <Row
+        title="Live dictation"
+        description="Transcribe while you speak. Text updates as you talk; the final pass cleans up."
+      >
+        <props.ui.Switch
+          label="Live dictation"
+          hideLabel
+          checked={value().liveDictation}
+          onChange={(checked) => set("liveDictation", checked)}
+        />
+      </Row>
       <TextRow
         ui={props.ui}
         title="Language"
