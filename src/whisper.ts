@@ -36,7 +36,8 @@ const MAX_RUNTIME_BYTES = 100e6;
 // available, process is not), so every process access goes through this guarded reference.
 // The values that matter are only read in the main process, where `process` exists.
 const proc: NodeJS.Process | undefined = typeof process === "undefined" ? undefined : process;
-const IS_WINDOWS = proc?.platform === "win32";
+// Shared with server.ts, which looks for whisper-server next to whisper-cli.
+export const IS_WINDOWS = proc?.platform === "win32";
 const WHISPER_BIN = IS_WINDOWS ? "whisper-cli.exe" : "whisper-cli";
 const RUNTIME_ASSET =
   proc?.arch === "arm64" ? "whisper-bin-win-cpu-arm64.zip" : "whisper-bin-x64.zip";
@@ -69,28 +70,34 @@ const isExecutable = (file: string) => {
 };
 
 // The zip layout can shift between builds, so look one directory deep in the managed dir too.
-function findWhisperIn(dir: string): string | undefined {
-  const direct = path.join(dir, WHISPER_BIN);
+function findIn(dir: string, binary: string): string | undefined {
+  const direct = path.join(dir, binary);
   if (isExecutable(direct)) return direct;
   if (!IS_WINDOWS || !fs.existsSync(dir)) return undefined;
   return fs
     .readdirSync(dir, { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
-    .map((entry) => path.join(dir, entry.name, WHISPER_BIN))
+    .map((entry) => path.join(dir, entry.name, binary))
     .find(isExecutable);
 }
 
-export function findWhisper(): string | undefined {
+// Searches for a whisper.cpp binary by name. Shared by whisper-cli and the
+// sibling whisper-server (see server.ts), which ship in the same directories.
+export function findWhisperBinary(binary: string): string | undefined {
   const dirs = [
     ...(IS_WINDOWS ? [RUNTIME_DIR] : []),
     ...BINARY_DIRS,
     ...(proc?.env.PATH ?? "").split(path.delimiter),
   ].filter((dir) => path.isAbsolute(dir));
   for (const dir of dirs) {
-    const file = dir === RUNTIME_DIR ? findWhisperIn(dir) : path.join(dir, WHISPER_BIN);
+    const file = dir === RUNTIME_DIR ? findIn(dir, binary) : path.join(dir, binary);
     if (file !== undefined && isExecutable(file)) return file;
   }
   return undefined;
+}
+
+export function findWhisper(): string | undefined {
+  return findWhisperBinary(WHISPER_BIN);
 }
 
 export function formatSize(bytes: number): string {
@@ -231,6 +238,13 @@ export async function downloadRuntime(): Promise<string> {
   }
 }
 
+// whisper-cli and whisper-server both default to a handful of threads: measured
+// ~8 s for an 8 s clip on a 32-core box, 2.9 s with 16. Cap at 16; the gain
+// flattens past that. Shared with server.ts so both paths run the same width.
+export function whisperThreads(): number {
+  return Math.max(1, Math.min(os.cpus().length, 16));
+}
+
 export function parseWhisperOutput(stdout: string): string {
   return stdout
     .replace(/\[.*?\]/g, "")
@@ -248,10 +262,18 @@ export async function transcribe(
   try {
     assertWav(wav);
     fs.writeFileSync(file, wav);
-    // whisper-cli defaults to a handful of threads: measured ~8 s for an 8 s clip on a
-    // 32-core box, 2.9 s with 16. Cap at 16; the gain flattens past that.
-    const threads = String(Math.max(1, Math.min(os.cpus().length, 16)));
-    const args = ["-m", input.model, "-f", file, "-l", input.language, "-np", "-nt", "-t", threads];
+    const args = [
+      "-m",
+      input.model,
+      "-f",
+      file,
+      "-l",
+      input.language,
+      "-np",
+      "-nt",
+      "-t",
+      String(whisperThreads()),
+    ];
     const { code, stdout, stderr } = await run(input.binary, args);
     // whisper-cli exits 0 on an unknown language and prints the error instead.
     const languageError = stderr.match(/error: unknown language '([^']+)'/);
