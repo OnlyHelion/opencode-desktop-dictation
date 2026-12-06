@@ -76,9 +76,8 @@ test("poisons the slot after a failed start until stopped", async () => {
     assert.ok(!(err instanceof ChunkServerUnavailable));
     return true;
   });
-  // While poisoned, ensure fails fast without retrying the spawn...
+  // While poisoned, ensure fails fast without retrying the spawn.
   await assert.rejects(ensureChunkServer(opts), ChunkServerUnavailable);
-  // ...and infer refuses too.
   await assert.rejects(
     transcribeChunkServer(Uint8Array.from([1, 2, 3, 4])),
     ChunkServerUnavailable,

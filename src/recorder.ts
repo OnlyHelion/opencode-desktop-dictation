@@ -1,9 +1,5 @@
-import { HOP_MS, WINDOW_MS, resample } from "./chunks.ts";
+import { HOP_MS, SOUND_LEVEL, WINDOW_MS, resample } from "./chunks.ts";
 import { SAMPLE_RATE, encodeWav } from "./wav.ts";
-
-// RMS below this counts as silence for chunk gating: the same threshold as the
-// meter in gui.tsx (kept local because the renderer sandbox bundles one file).
-const SOUND_LEVEL = 0.01;
 
 export interface Chunk {
   wav: Uint8Array;
@@ -11,7 +7,7 @@ export interface Chunk {
 }
 
 export interface Recording {
-  // Mic loudness right now, as RMS from 0 to 1.
+  // Mic loudness, as RMS from 0 to 1.
   level(): number;
   stop(): Promise<Uint8Array>;
   cancel(): void;
@@ -65,7 +61,6 @@ export async function record(): Promise<Recording> {
   // Samples already covered by earlier chunk() hops.
   let cursor = 0;
   let finished = false;
-  // Copy a contiguous sample range out of the block list.
   const sliceSamples = (start: number, length: number) => {
     const out = new Float32Array(length);
     let written = 0;
@@ -109,7 +104,7 @@ export async function record(): Promise<Recording> {
       // Empty only if a call arrives later than a whole window after the hop.
       if (hop.length === 0) return undefined;
       const rms = Math.sqrt(hop.reduce((sum, sample) => sum + sample * sample, 0) / hop.length);
-      // Silent hops are skipped entirely: no context is carried between chunks.
+      // Silent hops emit no chunk: silence carries no words to transcribe.
       if (rms < SOUND_LEVEL) return undefined;
       return { wav: encodeWav(resample(window, meter.sampleRate, SAMPLE_RATE)), hasSpeech: true };
     },

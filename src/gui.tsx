@@ -12,7 +12,7 @@ import {
   type ToastHandle,
   type ToastOptions,
 } from "@opencode/plugin/gui";
-import { dedupeChunk } from "./chunks.ts";
+import { dedupeChunk, SOUND_LEVEL } from "./chunks.ts";
 import { type BrowsedFolder } from "./model-row.ts";
 import { type Chunk, type Recording, record } from "./recorder.ts";
 import {
@@ -41,8 +41,6 @@ import {
 } from "./whisper.ts";
 import { MAX_SECONDS } from "./wav.ts";
 
-// RMS above this counts as sound. Silence with noise suppression stays well below.
-const SOUND_LEVEL = 0.01;
 // How long the pill shows sound after the last sound.
 const HEARD_MS = 1000;
 const METER_MS = 100;
@@ -67,8 +65,7 @@ type Status =
   | { kind: "downloading"; what: string };
 
 // One live-dictation session per recording. The composer text at start is the
-// baseline; chunk transcripts compose into the draft; the composer shows
-// baseline + draft until the final pass replaces it.
+// baseline; chunk transcripts compose into the draft.
 interface LiveSession {
   recording: Recording;
   // The composer captured when dictation started: every live write, and the
@@ -77,17 +74,13 @@ interface LiveSession {
   baseline: string;
   draft: string;
   // True while a chunk transcription is in flight. The tick skips while busy,
-  // so chunk() is not called and no hop is consumed; the next call covers a
-  // wider window and dedupeChunk repairs the seam.
+  // so chunk() is not called and no hop is consumed.
   busy: boolean;
   // Set by endLive() so an in-flight chunk never writes after finish()/cancel().
   done: boolean;
-  // Chunk errors toast at most once per recording.
   toasted: boolean;
 }
 
-// Same shape for the final pass and each live chunk: a WAV plus the model and
-// language to transcribe it with.
 const TranscribeInput = Schema.Struct({
   wav: Schema.Uint8Array,
   model: Schema.String,
@@ -121,7 +114,7 @@ const DictationIpc = Ipc.define({
     // 20 MB, so the main process lists the folder's .bin models instead.
     listModels: { input: Schema.String, output: Schema.Array(ModelFileInfo) },
     transcribe: { input: TranscribeInput, output: Schema.String },
-    // Live dictation: one overlapping chunk at a time, same shape as transcribe.
+    // Live dictation: one overlapping chunk at a time.
     transcribeChunk: { input: TranscribeInput, output: Schema.String },
     // Resident whisper-server control for live chunks. Both return a boolean
     // the window ignores: any failure just means chunks fall back to the CLI
@@ -202,12 +195,8 @@ export default Plugin.define({
 
     const discard = () => {
       recording?.cancel();
-      // Drop queued/in-flight live work and every composer write with it.
       endLive();
       endRecording();
-      // Safety net for paths that never reached a live session; stopping a
-      // server that is not running is a no-op.
-      void whisper.stopChunkServer().catch(() => {});
     };
 
     onCleanup(discard);
@@ -320,8 +309,6 @@ export default Plugin.define({
       }
       toast?.dismiss();
       startMeter(recording);
-      // Live dictation is opt-in and only starts with this recording. With
-      // the toggle off nothing below runs and behavior is exactly as before.
       if (settings().liveDictation) {
         const session: LiveSession = {
           recording,
@@ -383,8 +370,7 @@ export default Plugin.define({
       }
       if (liveSession) {
         // Replace the live draft with the final transcript instead of
-        // appending: the final pass repairs the chunk seams. The write goes to
-        // the composer the draft went to, captured when dictation started.
+        // appending: the final pass repairs the chunk seams.
         liveSession.composer.setText(liveSession.baseline + text);
         liveSession.composer.focus();
       } else {
@@ -449,10 +435,11 @@ export default Plugin.define({
     };
     const onKeyDown = (event: KeyboardEvent) => {
       // While dictating - or while the final pass is still running - a plain Enter
-      // stops the session instead of sending: sending then would ship the raw draft
-      // and skip the cleanup pass that repairs the chunk seams. The capture phase
-      // keeps the host's own Enter handler off the composer. Shift+Enter stays a
-      // newline, and Enter during an IME composition commits the composition.
+      // is blocked instead of sent: sending then would ship the raw draft and skip
+      // the cleanup pass that repairs the chunk seams. During the final pass the
+      // recording has already stopped, so here it only blocks the send. The capture
+      // phase keeps the host's own Enter handler off the composer. Shift+Enter stays
+      // a newline, and Enter during an IME composition commits the composition.
       if (
         event.key === "Enter" &&
         !event.shiftKey &&
@@ -497,7 +484,6 @@ export default Plugin.define({
     // .bin files inside it for a second pick in the settings row. Cancelled
     // folders resolve to undefined; a failed listing toasts and resolves to the
     // folder with no files, so the row still says where it looked.
-    // Hidden on web, where ctx.desktop does not exist.
     const browse = (() => {
       // Captured in a local: ctx.desktop's narrowing does not survive the closure.
       const desktop = ctx.desktop;
@@ -519,8 +505,6 @@ export default Plugin.define({
         }
         if (folder === undefined) return undefined;
         try {
-          // The row heads its list with the folder's name, so the path travels with
-          // the files rather than being read back out of one of their paths.
           return { folder, files: await whisper.listModels(folder) };
         } catch (err) {
           notify({
@@ -600,8 +584,7 @@ export default Plugin.define({
       });
     };
 
-    // The final pass always runs whisper-cli (never the resident server):
-    // resolve the settings names to files, then hand off.
+    // The final pass always runs whisper-cli (never the resident server).
     const runTranscribe = async (wav: Uint8Array, model: string, language: string) => {
       const modelFile = findModel(resolveModel(model));
       const binary = findWhisper();
@@ -615,8 +598,8 @@ export default Plugin.define({
           const model = resolveModel(name);
           const found = findModel(model) !== undefined;
           // A browsed path that no longer exists is a settings problem, not a
-          // missing download: name/size would offer a Hugging Face download of
-          // the wrong file, so report it as an error instead.
+          // missing download: left to fall through, the size lookup would fail with
+          // a confusing Hugging Face error, so report a clear not-found error instead.
           if (!found && isModelPath(model)) throw new Error(`Model file not found: ${model}`);
           return {
             whisper: findWhisper() !== undefined,
@@ -655,12 +638,11 @@ export default Plugin.define({
       transcribe: async ({ wav, model, language }) => runTranscribe(wav, model, language),
 
       // Live chunks prefer the resident whisper-server (the model stays
-      // loaded across chunks); the final pass never takes this path. A server
-      // failure drops this chunk to the CLI path, and the module stays poisoned
-      // for the rest of the session (server.ts already killed the slot), so
-      // later chunks go straight to CLI instead of stalling the queue on a
-      // retry. The window's endLive()/discard() stopChunkServer() resets it
-      // for the next session.
+      // loaded across chunks). A server failure drops this chunk to the CLI path,
+      // and the module stays poisoned for the rest of the session (server.ts
+      // already killed the slot), so later chunks go straight to CLI instead of
+      // stalling on a retry. The stopChunkServer() call in the window's endLive()
+      // resets it for the next session.
       transcribeChunk: async ({ wav, model, language }) => {
         const modelFile = findModel(resolveModel(model));
         const binary = findWhisper();

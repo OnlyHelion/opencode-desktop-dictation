@@ -235,7 +235,7 @@ function runtimeAsset(): Promise<RuntimeAsset> {
 }
 
 // Downloads and extracts the official Windows build into RUNTIME_DIR.
-// tar.exe ships with Windows 10 and later, and System32 is on even Desktop's minimal PATH.
+// tar.exe ships with Windows 10 1803 and later, and System32 is on even Desktop's minimal PATH.
 export async function downloadRuntime(): Promise<string> {
   const asset = await runtimeAsset();
   fs.mkdirSync(RUNTIME_DIR, { recursive: true });

@@ -1,13 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import {
-  clipLabel,
-  displayName,
-  folderBaseName,
-  modelFileLabel,
-  pickConfirmation,
-} from "../src/model-row.ts";
+import { clipLabel, displayName, folderBaseName, pickConfirmation } from "../src/model-row.ts";
 import type { ModelFile } from "../src/whisper.ts";
 
 const file = (name: string, size: number): ModelFile => ({
@@ -29,17 +23,6 @@ test("folderBaseName keeps a drive root or / readable instead of naming it nothi
   assert.equal(folderBaseName("models"), "models");
 });
 
-test("modelFileLabel names the file and its size", () => {
-  assert.equal(
-    modelFileLabel(file("ggml-small.en.bin", 465_000_000)),
-    "ggml-small.en.bin (465 MB)",
-  );
-  assert.equal(
-    modelFileLabel(file("ggml-medium.en.bin", 1_500_000_000)),
-    "ggml-medium.en.bin (1.5 GB)",
-  );
-});
-
 test("pickConfirmation names the file the pick applied", () => {
   assert.equal(pickConfirmation(file("ggml-small.en.bin", 1)), "Using ggml-small.en.bin");
 });
@@ -53,7 +36,6 @@ test("clipLabel drops the tail of a too-long label behind a trailing ellipsis", 
   assert.ok(clipped.startsWith("aaaa"));
   assert.ok(clipped.endsWith("…"));
   assert.equal(clipped, `${long.slice(0, 31)}…`);
-  // The cap is parameterised for callers that need a tighter budget.
   assert.equal(clipLabel("short.bin", 9), "short.bin");
   assert.equal(clipLabel("1234567890", 8), "1234567…");
 });

@@ -74,7 +74,8 @@ function Row(props: {
   );
 }
 
-// A text setting saved on Enter or Apply, so a half-typed model name never triggers a download.
+// A text setting saved on Enter or Apply, and only when valid, so a half-typed
+// value is never committed.
 function TextRow(props: {
   ui: Ui;
   title: string;
@@ -153,8 +154,7 @@ type UiSelectProps = {
 // A saved value may be a preset name or an absolute path to a .bin file (via
 // Browse…); either shows in the control.
 //
-// The layout is variant C of prototype-model-row.html ("Aligned master-detail"): a
-// fixed-width control column with a top row (preset select + compact Browse…) and,
+// The layout is a fixed-width control column with a top row (preset select + compact Browse…) and,
 // below it, the folder panel. Picking Custom… adds a second row - the typed name
 // under the dropdown, Apply under Browse… - which disappears again when a preset is
 // picked or a folder is confirmed. The panel opens when Browse… confirms a folder and then
@@ -166,9 +166,6 @@ function ModelRow(props: {
   value: string;
   save: (value: string) => void;
   description: JSX.Element;
-  // Browse… resolves to the folder the user picked and the .bin files in it, or
-  // undefined when the folder dialog was cancelled. The host's file dialog cannot
-  // return them directly: it refuses selections over 20 MB.
   browse?: () => Promise<BrowsedFolder | undefined>;
   notify?: (title: string, description?: string) => void;
 }) {
@@ -186,7 +183,6 @@ function ModelRow(props: {
   // again, so the two ways of naming a model never stack.
   const [custom, setCustom] = createSignal(false);
   const [draft, setDraft] = createSignal(props.value);
-  // Names and picked paths are both valid here; the dialog only ever returns paths.
   const valid = () => draft() !== "" && isModelSetting(draft());
   // The field follows the saved value whenever that value changes: a pick, a
   // preset or a save from another window. It deliberately reads nothing of the
@@ -207,7 +203,6 @@ function ModelRow(props: {
   };
   const browse = async () => {
     const browsed = await props.browse?.();
-    // Cancelling the folder dialog changes nothing: the panel, if open, stays as it was.
     if (browsed === undefined) return;
     // A confirmed folder opens the panel, or refreshes it when it was already open.
     // It also closes the custom field: a folder pick is the other way of naming a
@@ -219,8 +214,7 @@ function ModelRow(props: {
   // pointing at the old value while the pick sits unsaved. The panel stays open:
   // the toast, the select's label (which shows the saved value via displayName) and
   // the check moving onto the picked row are the confirmation, and keeping the panel
-  // open makes the next pick a single click. The check and tint compare against
-  // props.value, so they follow the save immediately, in place.
+  // open makes the next pick a single click.
   const pickFile = (file: ModelFile) => {
     props.save(file.path);
     setPicked(pickConfirmation(file));
@@ -258,7 +252,7 @@ function ModelRow(props: {
 
   return (
     <Row title="Model" description={props.description} align="start">
-      {/* Variant C's fixed-width control column. The host's control slot is
+      {/* The fixed-width control column. The host's control slot is
           right-aligned and goes full width under 640px, so the column also caps
           itself at the slot's width. */}
       <div
@@ -271,9 +265,7 @@ function ModelRow(props: {
         }}
       >
         {/* Two aligned columns: the select with its Custom… field under it on the
-            left, the Browse… button with Apply under it on the right. The field row
-            exists only while Custom… is picked; choosing a preset or confirming a
-            folder removes it, so the two ways of naming a model never stack. The
+            left, the Browse… button with Apply under it on the right. The
             right column is auto-sized by the wider of the two buttons and both sit
             right-aligned in it, so Apply lands directly under Browse…. */}
         <div
@@ -320,9 +312,9 @@ function ModelRow(props: {
               )}
             </Show>
           </div>
-          {/* Hidden on web, where there is no folder dialog. Clicking Browse… while
-              the panel is open re-runs the folder dialog: a confirmed folder
-              refreshes the panel in place, a cancelled one leaves it as it was. */}
+          {/* Clicking Browse… while the panel is open re-runs the folder dialog: a
+              confirmed folder refreshes the panel in place, a cancelled one leaves it
+              as it was. */}
           <Show when={props.browse !== undefined}>
             <span class="flex justify-end">
               <props.ui.Button
@@ -375,8 +367,6 @@ function ModelRow(props: {
               >
                 {`Models in ${folderBaseName(browsed().folder)}`}
               </div>
-              {/* The full folder path, muted and ellipsized; the title attribute
-                  carries the whole path when the column is too narrow to show it. */}
               <div
                 class="text-11-regular text-v2-text-text-muted"
                 title={browsed().folder}
@@ -464,9 +454,8 @@ function ModelRow(props: {
             </div>
           )}
         </Show>
-        {/* The only proof a pick landed: the field alone can look unchanged when
-            the saved value already equals what was clicked. Right-aligned at the
-            column's edge, where the prototype's saved line sits. */}
+        {/* What the last pick applied. Useful when the saved value already equalled the
+            click, so the select and check do not visibly change. */}
         <Show when={picked() !== undefined}>
           <span class="text-11-regular text-v2-text-text-muted" style={{ "text-align": "right" }}>
             {picked()}

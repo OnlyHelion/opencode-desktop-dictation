@@ -1,4 +1,4 @@
-import { formatSize, type ModelFile } from "./whisper.ts";
+import type { ModelFile } from "./whisper.ts";
 
 // The Model row's folder pick, as pure string logic. It lives outside the .tsx so
 // `node --test` can exercise it: the test runner strips types but cannot parse JSX.
@@ -22,12 +22,6 @@ export function folderBaseName(folder: string): string {
   return name === "" || /^[A-Za-z]:$/.test(name) ? folder : name;
 }
 
-// One row of the list. The size is what tells two models of the same name apart at
-// a glance, and it is the only other fact the listing carries.
-export function modelFileLabel(file: ModelFile): string {
-  return `${file.name} (${formatSize(file.size)})`;
-}
-
 // The note that confirms a pick applied. A pick that gives no feedback is
 // indistinguishable from a pick that did nothing, which is what made the old
 // floating list look broken.
@@ -48,8 +42,7 @@ export function displayName(value: string): string {
 // to Browse…), and the host ships no ellipsis rule of its own for the value text: a
 // name longer than the control would wrap or overflow the fixed-height trigger. This
 // keeps the head and drops the tail behind a trailing ellipsis, so the name reads from
-// the start up to whatever fits. The dropdown list still carries the full label, so
-// nothing is lost, only not in the trigger.
+// the start up to whatever fits.
 export function clipLabel(label: string, max = 32): string {
   return label.length <= max ? label : `${label.slice(0, max - 1)}…`;
 }

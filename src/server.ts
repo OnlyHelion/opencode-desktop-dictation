@@ -7,8 +7,8 @@ import { findWhisperBinary, IS_WINDOWS } from "./whisper.ts";
 // whisper-cli spawn (which reloads the model every time), the server keeps the
 // model in memory across chunks. One slot at a time, keyed by (model, language):
 // a request for a different key stops the old server and starts a new one.
-// ANY failure poisons the slot so the caller falls back to the CLI path - live
-// dictation must never break because of the server.
+// A failed start or a failed request poisons the slot so the caller falls back
+// to the CLI path - live dictation must never break because of the server.
 //
 // This bundle is also evaluated in the window sandbox, so (like whisper.ts) this
 // module only touches node: builtins and never `process`/`os` directly; the one
@@ -31,8 +31,8 @@ const PROBE_TIMEOUT_MS = 2_000;
 const INFER_TIMEOUT_MS = 30_000;
 // Safety net: a window that dies without calling stopChunkServer() would leave a
 // ~600 MB resident process behind, so auto-stop 120 s after the last chunk. A
-// killed OpenCode main process can still orphan the server until the idle timer
-// fires in a NEW main process - documented v2 limitation, no process sweeping.
+// killed OpenCode main process still orphans the server indefinitely - known
+// v2 limitation; nothing sweeps it.
 const IDLE_TIMEOUT_MS = 120_000;
 // Keep the last ~64 KB of server output so startup failures quote a log tail.
 const MAX_LOG_BYTES = 64 * 1024;
@@ -58,8 +58,9 @@ interface Slot {
 }
 
 let slot: Slot | undefined;
-// Set by the first ensure/infer failure; only stopChunkServer() clears it, so a
-// broken server is never retried within a session (chunks go straight to CLI).
+// Set by a failed start or a failed request; only stopChunkServer() clears it,
+// so a server that fails that way is not retried within a session. (A server
+// that merely exits between chunks is marked dead and restarted on next ensure.)
 let poisoned = false;
 // Serializes concurrent ensureChunkServer calls into a single start. The window
 // starts one live session at a time, so concurrent ensures share one key.
@@ -73,7 +74,6 @@ export function findWhisperServer(): string | undefined {
   return findWhisperBinary(SERVER_BIN);
 }
 
-// Keeps the last MAX_LOG_BYTES of server output; older chunks fall off the front.
 function createLog() {
   const parts: string[] = [];
   let size = 0;
@@ -145,7 +145,7 @@ function probeReady(port: number): Promise<boolean> {
       }
     };
     const request = http.get(`http://127.0.0.1:${port}/`, (response) => {
-      response.resume(); // drain the body; only the answer matters
+      response.resume();
       done(true);
     });
     request.setTimeout(PROBE_TIMEOUT_MS, () => request.destroy());
@@ -156,8 +156,8 @@ function probeReady(port: number): Promise<boolean> {
 }
 
 // A start failure where the process died before becoming ready: worth one retry
-// on a fresh port. Timeouts are NOT retried - the port answered but the model
-// load is slow or stuck, and a fresh spawn would be slow again.
+// on a fresh port. Timeouts are NOT retried - the process is alive but never
+// answered, so the model load is slow or stuck and a fresh spawn would be too.
 class DiedDuringStartup extends Error {}
 
 function withLogTail(message: string, log: { tail(): string }): string {
@@ -165,7 +165,6 @@ function withLogTail(message: string, log: { tail(): string }): string {
   return tail === "" ? message : `${message}; server log: ${tail}`;
 }
 
-// Polls GET / every 250 ms until the server answers or the deadline passes.
 // Rejects with DiedDuringStartup (log tail appended by the caller) if the
 // process exits or errors first, so a dead spawn surfaces immediately instead
 // of waiting out the full timeout.
@@ -200,7 +199,6 @@ function killProc(proc: ChildProcess): void {
 
 async function startSlot(opts: EnsureOptions): Promise<Slot> {
   let lastError: Error | undefined;
-  // One retry with a fresh port if the spawn dies during startup.
   for (let attempt = 0; attempt < 2; attempt++) {
     const port = await freePort();
     const { proc, log } = spawnServer(opts, port);
@@ -233,26 +231,23 @@ export async function ensureChunkServer(opts: EnsureOptions): Promise<void> {
     slot.model === opts.model &&
     slot.language === opts.language
   )
-    return; // idempotent: this (model, language) is already warm.
+    return;
   starting ??= startNewSlot(opts);
   return starting;
 }
 
 async function startNewSlot(opts: EnsureOptions): Promise<void> {
-  // A server for a different (model, language) must go before the new one.
   killSlot();
   const generation = slotGeneration;
   try {
     const next = await startSlot(opts);
     if (generation !== slotGeneration) {
-      // stopChunkServer() ran mid-start: discard the result instead of leaking
-      // a server the caller just asked to kill.
       killProc(next.proc);
       return;
     }
     next.proc.once("close", () => {
       // Mark the slot dead so a crashed server is not trusted; the next infer
-      // fails fast and poisons, and a fresh ensure() restarts it.
+      // fails fast with ChunkServerUnavailable, and a fresh ensure() restarts it.
       if (slot === next) slot.dead = true;
     });
     slot = next;
@@ -269,7 +264,7 @@ async function startNewSlot(opts: EnsureOptions): Promise<void> {
 
 // whisper-server answers with JSON like { "text": " The quick brown fox...\n" }:
 // stray leading space and trailing newline, so trim before returning. Exported
-// for unit tests (the fetch path below needs no other seam).
+// for unit tests.
 export function parseInferenceResponse(text: string): string {
   let parsed: unknown;
   try {
@@ -286,7 +281,7 @@ export function parseInferenceResponse(text: string): string {
 
 // Manual multipart/form-data body: one `file` part carrying the WAV bytes, for
 // Node builds without fetch/FormData. The boundary is randomized so audio bytes
-// can never contain it. Exported for unit tests.
+// are vanishingly unlikely to contain it. Exported for unit tests.
 export function buildMultipartBody(wav: Uint8Array): { contentType: string; body: Uint8Array } {
   const boundary = `opencode-dictation-${Date.now().toString(16)}-${Math.random().toString(16).slice(2)}`;
   const head = Buffer.from(

@@ -3,6 +3,10 @@
 // transcripts against the running draft; both pieces live here so they can be
 // unit tested without a browser.
 
+// RMS above this counts as sound; shared by the meter and chunk gating. Silence
+// with noise suppression stays well below.
+export const SOUND_LEVEL = 0.01;
+
 // New audio per chunk. Each chunk covers a HOP of fresh audio plus a WINDOW
 // overall, so WINDOW_MS > HOP_MS and consecutive chunks overlap: whisper gets
 // context across the cut and the dedupe below can repair the seam.

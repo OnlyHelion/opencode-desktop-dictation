@@ -24,7 +24,7 @@ export const DEFAULT_SETTINGS: Settings = {
 // Any model from Hugging Face's whisper.cpp repo, named without its `ggml-` prefix and `.bin` suffix.
 export const isModel = (value: string) => /^[\w.-]+$/.test(value) && !value.startsWith(".");
 
-// An absolute path to a local .bin model file, as the Browse dialog returns it. Pure string
+// An absolute path to a local .bin model file, as a pick in the Browse folder panel saves it. Pure string
 // logic: this runs in the window sandbox, where there is no `process` to ask which OS form
 // to expect, so both the Windows drive form and the POSIX form are accepted.
 export const isModelPath = (value: string) =>
