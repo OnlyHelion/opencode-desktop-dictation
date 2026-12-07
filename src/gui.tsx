@@ -401,12 +401,8 @@ export default Plugin.define({
         if (current?.kind === "transcribing")
           return { label: "Transcribing…", icon: "pencil-line" };
         if (current?.kind !== "dictating") return undefined;
-        const keys = recordKeys();
-        const hint = keys
-          ? ` · ${settings().pushToTalk ? `Release ${keys}` : keys} or Enter to stop`
-          : " · Enter to stop";
         return {
-          label: `Dictating ${formatElapsed(current.elapsed)}${hint}`,
+          label: `Listening ${formatElapsed(current.elapsed)}`,
           icon: current.heard ? "waveform" : "dash",
           tone: current.heard ? "success" : "warning",
           title: current.heard ? "The mic hears you. Click to stop" : "No sound from the mic",
