@@ -8,6 +8,7 @@ import test from "node:test";
 
 import { DEFAULT_MODEL, resolveLanguage, resolveModel } from "../src/settings.ts";
 import {
+  clampThreads,
   findModel,
   formatSize,
   listModelFiles,
@@ -61,6 +62,14 @@ test("findModel uses an absolute path as-is when the file exists", () => {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("clamps threads to physical cores and the cap", () => {
+  assert.equal(clampThreads(8, 16), 8); // 8C/16T: skip the hyperthreads
+  assert.equal(clampThreads(6, 6), 6); // 6C/6T laptop
+  assert.equal(clampThreads(undefined, 4), 4); // detection failed: logical cores
+  assert.equal(clampThreads(32, 32), 16); // the ceiling holds on big machines
+  assert.equal(clampThreads(0, 8), 1); // degenerate detection stays >= 1
 });
 
 test("formats model sizes", () => {

@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -272,10 +272,50 @@ export async function downloadRuntime(): Promise<string> {
 }
 
 // whisper-cli and whisper-server both default to a handful of threads: measured
-// ~8 s for an 8 s clip on a 32-core box, 2.9 s with 16. Cap at 16; the gain
-// flattens past that. Shared with server.ts so both paths run the same width.
+// ~8 s for an 8 s clip on a 32-core box, 2.9 s with 16. Shared with server.ts
+// so both paths run the same width.
+//
+// The width caps at PHYSICAL cores, not logical: hyperthreads add 10-20% at
+// most, and oversubscription made encoding 2x slower on a 6-core laptop
+// (ggml-org/whisper.cpp#89, #3194, #200; details and sources in
+// docs/research/whisper-cpp-live-performance.md). The 16 ceiling stays: it was
+// the measured best on a 32-core box and the gain flattens past it.
+const THREAD_CAP = 16;
+
+// Physical-core detection, attempted once per process. macOS: sysctl. Windows:
+// one PowerShell CIM query (summed over sockets), ~0.5 s on the first call -
+// never at startup. Failure (or another platform) leaves the value undefined;
+// clampThreads then falls back to logical cores, the previous behaviour.
+const EXEC_OPTS = { timeout: 5_000, windowsHide: true };
+let physicalCores: number | undefined;
+let physicalCoresTried = false;
+
+function detectPhysicalCores(): number | undefined {
+  if (physicalCoresTried) return physicalCores;
+  physicalCoresTried = true;
+  let command: string | undefined;
+  if (proc?.platform === "darwin") command = "sysctl -n hw.physicalcpu";
+  else if (IS_WINDOWS)
+    command =
+      'powershell -NoProfile -Command "(Get-CimInstance Win32_Processor | Measure-Object NumberOfCores -Sum).Sum"';
+  if (command === undefined) return physicalCores;
+  try {
+    const parsed = Number.parseInt(execSync(command, EXEC_OPTS).toString().trim(), 10);
+    if (Number.isFinite(parsed) && parsed > 0) physicalCores = parsed;
+  } catch {
+    // Detection failed: stay on logical cores.
+  }
+  return physicalCores;
+}
+
+// The pure core of whisperThreads(), exported for unit tests: never above the
+// logical count or the cap, never below 1.
+export function clampThreads(physical: number | undefined, logical: number): number {
+  return Math.max(1, Math.min(physical ?? logical, logical, THREAD_CAP));
+}
+
 export function whisperThreads(): number {
-  return Math.max(1, Math.min(os.cpus().length, 16));
+  return clampThreads(detectPhysicalCores(), os.cpus().length);
 }
 
 export function parseWhisperOutput(stdout: string): string {

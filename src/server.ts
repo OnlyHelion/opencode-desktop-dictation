@@ -44,7 +44,8 @@ interface EnsureOptions {
   model: string;
   // Already-resolved language code ('auto' allowed).
   language: string;
-  // whisperThreads(): min(cpus, 16). The server defaults to 4 and must be told.
+  // whisperThreads(): physical cores, capped at 16 (whisper.ts). The server
+  // defaults to 4 and must be told.
   threads: number;
 }
 
