@@ -1,0 +1,4 @@
+# Store text files with LF inside the repo and check them out with LF on
+# every OS. Keeps `git status` quiet on Windows, where core.autocrlf=true
+# would otherwise expect CRLF working copies while tooling writes LF.
+* text=auto eol=lf
