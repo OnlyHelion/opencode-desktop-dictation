@@ -13,7 +13,6 @@ import {
   type ToastOptions,
 } from "@opencode/plugin/gui";
 import { dedupeChunk, SOUND_LEVEL } from "./chunks.ts";
-import { logTranscript } from "./debuglog.ts";
 import { type BrowsedFolder } from "./model-row.ts";
 import { type Chunk, type Recording, record } from "./recorder.ts";
 import {
@@ -346,15 +345,7 @@ export default Plugin.define({
       if (!text) {
         // The final pass heard nothing: in live mode the draft is already in
         // the composer, so keep it instead of claiming no speech.
-        if (liveSession?.draft) {
-          // Trailing-word diagnostics: the window-side half of the fingerprint.
-          // The main-side transcribe.log holds the final pass's raw output;
-          // this line records that the (possibly hallucinated) draft survived.
-          console.log(
-            `[dictation] final pass empty; kept live draft: ${JSON.stringify(liveSession.draft)}`,
-          );
-          return;
-        }
+        if (liveSession?.draft) return;
         notify({ title: "No speech detected" });
         return;
       }
@@ -578,17 +569,14 @@ export default Plugin.define({
     // The whisper-cli transcription path, with resolved inputs. Shared by the
     // final pass and by the live-chunk fallback (no server binary, or the
     // server failed for this chunk), so resolution happens once per call.
-    // The label names the run in the diagnostics log (docs/debugging.md).
     const transcribeViaCli = async (
       wav: Uint8Array,
       resolved: { modelFile: string; binary: string; language: string },
-      label: string,
     ) => {
       return transcribe(wav, {
         binary: resolved.binary,
         model: resolved.modelFile,
         language: resolved.language,
-        label,
       });
     };
 
@@ -597,11 +585,7 @@ export default Plugin.define({
       const modelFile = findModel(resolveModel(model));
       const binary = findWhisper();
       if (!modelFile || !binary) throw new Error("Speech model or whisper-cli missing");
-      return transcribeViaCli(
-        wav,
-        { modelFile, binary, language: resolveLanguage(language) },
-        "final",
-      );
+      return transcribeViaCli(wav, { modelFile, binary, language: resolveLanguage(language) });
     };
 
     ctx.provide(DictationIpc, {
@@ -669,22 +653,14 @@ export default Plugin.define({
               language: resolvedLanguage,
               threads: whisperThreads(),
             });
-            const text = await transcribeChunkServer(wav);
-            logTranscript([
-              `server chunk ${String(wav.byteLength)} bytes`,
-              `  text=${JSON.stringify(text)}`,
-            ]);
-            return text;
-          } catch (err) {
+            return await transcribeChunkServer(wav);
+          } catch {
             // No stopServer() here on purpose: it would clear the poison and
             // make every later chunk retry (and stall on) a broken server.
             // The chunk simply falls through to the CLI path below.
-            logTranscript([
-              `server chunk failed: ${err instanceof Error ? err.message : String(err)}`,
-            ]);
           }
         }
-        return transcribeViaCli(wav, { modelFile, binary, language: resolvedLanguage }, "chunk");
+        return transcribeViaCli(wav, { modelFile, binary, language: resolvedLanguage });
       },
 
       // Warm-up for a live session: the window fires this and ignores the

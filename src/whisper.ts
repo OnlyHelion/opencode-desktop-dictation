@@ -5,7 +5,6 @@ import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { logTranscript, saveWav } from "./debuglog.ts";
 import { SOUND_LEVEL } from "./chunks.ts";
 import { DEFAULT_MODEL, MODELS_URL, isModelPath } from "./settings.ts";
 import { SAMPLE_RATE, assertWav, trimTrailingSilence } from "./wav.ts";
@@ -289,16 +288,10 @@ export function parseWhisperOutput(stdout: string): string {
 
 export async function transcribe(
   wav: Uint8Array,
-  input: { binary: string; model: string; language: string; label?: string },
+  input: { binary: string; model: string; language: string },
 ): Promise<string> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-dictation-"));
   const file = path.join(dir, "recording.wav");
-  const started = Date.now();
-  const label = input.label ?? "final";
-  let code: number | null = null;
-  let stdout = "";
-  let stderr = "";
-  let trim = "trim=?";
   try {
     assertWav(wav);
     // Trailing-silence trim: whisper hallucinates words over long silent
@@ -311,11 +304,7 @@ export async function transcribe(
       SOUND_LEVEL,
       Math.round((SILENCE_PAD_MS * SAMPLE_RATE) / 1000),
     );
-    if (trimmed === undefined) {
-      trim = "trim=no sound";
-      return "";
-    }
-    trim = `trim=${(trimmed.keptSamples / SAMPLE_RATE).toFixed(1)}s of ${(trimmed.totalSamples / SAMPLE_RATE).toFixed(1)}s`;
+    if (trimmed === undefined) return "";
     fs.writeFileSync(file, trimmed.wav);
     const args = [
       "-m",
@@ -329,7 +318,7 @@ export async function transcribe(
       "-t",
       String(whisperThreads()),
     ];
-    ({ code, stdout, stderr } = await run(input.binary, args));
+    const { code, stdout, stderr } = await run(input.binary, args);
     // whisper-cli exits 0 on an unknown language and prints the error instead.
     const languageError = stderr.match(/error: unknown language '([^']+)'/);
     if (languageError) throw new Error(`Unknown whisper language: ${languageError[1]}`);
@@ -337,25 +326,6 @@ export async function transcribe(
       throw new Error(stderr.trim().split("\n").pop() || `whisper-cli exited (${code})`);
     return parseWhisperOutput(stdout);
   } finally {
-    // Trailing-word diagnostics: keep the original audio and the raw model
-    // output of every run so a repro can be replayed by hand
-    // (docs/debugging.md). Best effort and wrapped, so the temp dir is
-    // always cleaned up.
-    try {
-      const kept = saveWav(wav, label);
-      logTranscript([
-        `cli ${label} ${Date.now() - started} ms exit=${String(code)} ${trim}`,
-        `  model=${input.model}`,
-        `  language=${input.language}`,
-        `  binary=${input.binary}`,
-        `  wav=${kept ?? "(not kept)"}`,
-        `  stdout=${JSON.stringify(stdout)}`,
-        `  stderr=${JSON.stringify(stderr.slice(-4000))}`,
-        `  text=${JSON.stringify(parseWhisperOutput(stdout))}`,
-      ]);
-    } catch {
-      // Never let diagnostics break a transcription.
-    }
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }

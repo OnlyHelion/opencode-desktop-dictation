@@ -17,33 +17,6 @@ Learned on Desktop 2.4.5.
 - The toast "Desktop IPC handler failed" is Desktop's IPC client hiding a crash. The real
   error is on `err.cause`.
 
-## Transcription diagnostics
-
-Temporary diagnostics for the trailing-word bug (transcripts occasionally gain a stray
-"you" at the end). Every whisper-cli run keeps its audio, and every transcription
-appends the raw model output to a log, so a repro can be replayed by hand. Best
-effort and bounded; it never blocks dictation.
-
-| Artifact         | Where                                                                                                                                                                                                                  |
-| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Debug dir        | `%LOCALAPPDATA%\opencode-dictation\debug`; override with `OPENCODE_DICTATION_DEBUG_DIR`.                                                                                                                               |
-| `transcribe.log` | One entry per CLI run (label, duration, exit code, trim stats, model, language, kept WAV path, raw stdout/stderr, parsed text) plus one entry per live-chunk server result. Rotates to `transcribe.log.old` past 8 MB. |
-| `*.wav`          | The last 20 recordings kept - the original audio, before the trailing-silence trim - named `<timestamp>-<label>.wav` (`final` = final pass, `chunk` = live-chunk CLI fallback).                                        |
-
-The window-side companion line ("final pass empty; kept live draft") lands in
-`renderer.log` (see Logs above); together they show whether a stray word came
-from the final pass or survived from a live chunk.
-
-Replaying a kept WAV by hand, with the same flags the final pass uses:
-
-```text
-whisper-cli.exe -m <model .bin path> -f <kept .wav> -l <language> -np -nt -t 16
-```
-
-The log and WAVs contain dictation audio and text. This is temporary diagnostic
-code (`src/debuglog.ts` plus its call sites in `whisper.ts` and `gui.tsx`):
-remove it once the trailing-silence trim fix below is confirmed in the field.
-
 ## The trailing-silence trim
 
 whisper hallucinates words over long silent stretches: a recording of speech
