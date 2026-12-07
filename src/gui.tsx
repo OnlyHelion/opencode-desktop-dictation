@@ -26,6 +26,7 @@ import {
   DEFAULT_SETTINGS,
   Settings,
   isModelPath,
+  resolveInputDeviceId,
   resolveLanguage,
   resolveModel,
 } from "./settings.ts";
@@ -301,7 +302,13 @@ export default Plugin.define({
         return;
       }
       if (!(await ready())) return;
-      recording = await record();
+      // Pin the recording to the chosen mic, if any; a stale deviceId falls
+      // back to the default mic with a toast instead of failing.
+      const deviceId = resolveInputDeviceId(settings().inputDeviceId);
+      recording = await record({
+        deviceId: deviceId || undefined,
+        onFallback: (message) => notify({ title: message }),
+      });
       if (hold && !held) {
         discard();
         notify({ title: `Hold ${recordKeys()} while you talk` });
@@ -524,7 +531,8 @@ export default Plugin.define({
           id: "dictation",
           title: "Dictation",
           description: "Voice dictation with whisper.cpp",
-          keywords: "voice speech whisper microphone auto-send push-to-talk model language",
+          keywords:
+            "voice speech whisper microphone input device auto-send push-to-talk model language",
         },
       ],
       render: () => (

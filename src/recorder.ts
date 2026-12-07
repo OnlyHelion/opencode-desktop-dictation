@@ -19,14 +19,36 @@ export interface Recording {
   chunk(): Chunk | undefined;
 }
 
-// Records the default microphone, then decodes and resamples to 16 kHz mono WAV.
+// Records the microphone, then decodes and resamples to 16 kHz mono WAV.
 // While recording, the same stream is also tapped for live dictation: raw PCM
 // accumulates here and chunk() hands out overlapping 16 kHz slices. The final
 // full-file WAV path (stop()) is unchanged and stays the final-pass source.
-export async function record(): Promise<Recording> {
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
-  });
+//
+// `options.deviceId` pins the recording to one microphone (exact match). When
+// that device is gone or unavailable the call falls back to the system default
+// mic and reports it through `options.onFallback`, so dictation keeps working
+// instead of failing on a stale deviceId. With no deviceId the OS default mic
+// is used, as before.
+export async function record(options?: {
+  deviceId?: string;
+  onFallback?: (message: string) => void;
+}): Promise<Recording> {
+  const base = { channelCount: 1, echoCancellation: true, noiseSuppression: true };
+  let stream: MediaStream;
+  if (options?.deviceId) {
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { ...base, deviceId: { exact: options.deviceId } },
+      });
+    } catch {
+      // The chosen device is gone (unplugged, disabled): fall back to the
+      // default mic so recording still starts, and say so.
+      options.onFallback?.("Selected microphone unavailable - using the system default");
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { ...base } });
+    }
+  } else {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { ...base } });
+  }
   const recorder = new MediaRecorder(stream);
   const chunks: Blob[] = [];
   recorder.ondataavailable = (event) => chunks.push(event.data);

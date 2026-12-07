@@ -1,4 +1,13 @@
-import { For, Show, createEffect, createSignal, type Accessor, type JSX } from "solid-js";
+import {
+  For,
+  Show,
+  createEffect,
+  createSignal,
+  onCleanup,
+  onMount,
+  type Accessor,
+  type JSX,
+} from "solid-js";
 import type { Persisted, System, Ui } from "@opencode/plugin/gui";
 import {
   type BrowsedFolder,
@@ -12,6 +21,8 @@ import {
   DEFAULT_MODEL,
   MODELS_URL,
   type Settings,
+  cleanDeviceLabel,
+  dedupeAudioInputs,
   isLanguage,
   isModelSetting,
 } from "./settings.ts";
@@ -127,6 +138,14 @@ const MODEL_PRESETS = [
 // the typed-name field under the dropdown.
 const CUSTOM = "Custom…";
 const CUSTOM_LABEL = "Custom";
+// The Input device dropdown's "System default" entry. The setting stores ""
+// for the system default mic, but the host's Select treats an empty option
+// value as "no selection" and renders the closed control empty, so the entry
+// rides a sentinel that can never collide with a deviceId (enumerated device
+// ids are opaque strings; the underscores make a collision implausible). The
+// row maps the sentinel back to "" on save and back on display.
+const SYSTEM_DEFAULT = "__system_default__";
+const SYSTEM_DEFAULT_LABEL = "System default";
 // Browse and Apply are the two buttons stacked on the control column's right edge;
 // the host sizes settings buttons to their text (button-v2 { width: fit-content }),
 // which made them look mismatched, and the Button component does not forward a style
@@ -466,6 +485,120 @@ function ModelRow(props: {
   );
 }
 
+// The microphone picker row. Device labels and deviceIds stay empty until
+// microphone permission is granted, so on mount the row opens a probe stream
+// (and stops it right away) to trigger the prompt, then enumerates the audio
+// inputs. If permission is still missing, generic "Microphone N" labels keep
+// the list usable. The list refreshes on the devicechange event while the row
+// is mounted, and the saved device stays visible even when it is not currently
+// present, so the control never silently falls back to the placeholder.
+//
+// Windows exposes the same physical mic once per endpoint role, tagging the
+// label ("Default - …", "Communications - …"); dedupeAudioInputs collapses
+// those to one entry per physical mic. The "System default" entry rides the
+// SYSTEM_DEFAULT sentinel because the host's Select renders an option with an
+// empty value as no selection at all (chevron-only closed control).
+function InputDeviceRow(props: {
+  ui: Ui;
+  value: string;
+  save: (value: string) => void;
+  description: JSX.Element;
+  notify?: (title: string, description?: string) => void;
+}) {
+  const [devices, setDevices] = createSignal<MediaDeviceInfo[]>([]);
+
+  const refresh = async () => {
+    try {
+      const probe = await navigator.mediaDevices.getUserMedia({ audio: true });
+      probe.getTracks().forEach((track) => track.stop());
+    } catch {
+      // Denied or no mic at all: enumerate anyway. The generic labels below
+      // still list what the OS sees; picking one of those saves "" (the
+      // system default) because their deviceId is empty without permission.
+    }
+    const all = await navigator.mediaDevices.enumerateDevices();
+    setDevices(all.filter((device) => device.kind === "audioinput"));
+  };
+
+  onMount(() => {
+    void refresh();
+    const onChanged = () => void refresh();
+    navigator.mediaDevices.addEventListener("devicechange", onChanged);
+    onCleanup(() => navigator.mediaDevices.removeEventListener("devicechange", onChanged));
+  });
+
+  // The stored value in Select space: "" (system default) becomes the
+  // sentinel the dropdown can actually render as selected.
+  const selectValue = () => (props.value === "" ? SYSTEM_DEFAULT : props.value);
+
+  const options = () => {
+    const raw = devices().map((device, index) => ({
+      deviceId: device.deviceId,
+      label: device.label || `Microphone ${index + 1}`,
+    }));
+    const list = dedupeAudioInputs(raw, props.value).map((device) => ({
+      value: device.deviceId,
+      // The cleaned display name (no role tag, USB id, wrapping or instance
+      // index), so the closed control and the menu agree.
+      label: cleanDeviceLabel(device.label),
+    }));
+    // Keep the saved device in the list even when it is not currently
+    // present, so the control shows what is saved instead of the placeholder.
+    // The synthetic label deliberately bypasses cleanDeviceLabel: the
+    // cleaner would unwrap "Microphone (...)" and leave just "not connected".
+    if (props.value !== "" && !list.some((option) => option.value === props.value)) {
+      list.unshift({ value: props.value, label: "Microphone (not connected)" });
+    }
+    return [{ value: SYSTEM_DEFAULT, label: SYSTEM_DEFAULT_LABEL }, ...list];
+  };
+  const labelOf = (value: string) =>
+    options().find((option) => option.value === value)?.label ?? SYSTEM_DEFAULT_LABEL;
+  const pick = (next: string) => {
+    props.save(next === SYSTEM_DEFAULT ? "" : next);
+    props.notify?.("Input device changed", labelOf(next));
+  };
+
+  const Select = (props.ui as Ui & { Select?: (select: UiSelectProps) => JSX.Element }).Select as
+    | ((select: UiSelectProps) => JSX.Element)
+    | undefined;
+
+  return (
+    <Row title="Input device" description={props.description}>
+      {/* Right-anchored like every other settings dropdown (see ModelRow): the
+          host's Select sizes itself to its label, so a right-aligned flex box
+          locks its right edge - and with it the chevron - at the row's right
+          edge in every state, and a longer mic name grows the control
+          leftward instead of sliding the chevron. */}
+      <div class="min-w-0 flex justify-end">
+        <Show
+          when={Select !== undefined}
+          fallback={
+            <props.ui.Menu
+              trigger="button"
+              label={labelOf(selectValue())}
+              items={options().map((option) => ({
+                label: option.label,
+                onSelect: () => pick(option.value),
+              }))}
+            />
+          }
+        >
+          {Select !== undefined ? (
+            <Select
+              label="Input device"
+              options={options()}
+              value={selectValue()}
+              onChange={pick}
+            />
+          ) : (
+            <span />
+          )}
+        </Show>
+      </div>
+    </Row>
+  );
+}
+
 export function SettingsView(props: Props) {
   const value = () => props.settings.value;
   const set = <K extends keyof Settings>(key: K, next: Settings[K]) =>
@@ -523,6 +656,13 @@ export function SettingsView(props: Props) {
           onChange={(checked) => set("liveDictation", checked)}
         />
       </Row>
+      <InputDeviceRow
+        ui={props.ui}
+        value={value().inputDeviceId}
+        save={(next) => set("inputDeviceId", next)}
+        notify={props.notify}
+        description="Which microphone to record from. System default follows your OS setting."
+      />
       <TextRow
         ui={props.ui}
         title="Language"
