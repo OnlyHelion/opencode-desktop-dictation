@@ -6,8 +6,9 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { logTranscript, saveWav } from "./debuglog.ts";
+import { SOUND_LEVEL } from "./chunks.ts";
 import { DEFAULT_MODEL, MODELS_URL, isModelPath } from "./settings.ts";
-import { assertWav } from "./wav.ts";
+import { SAMPLE_RATE, assertWav, trimTrailingSilence } from "./wav.ts";
 
 // Checked even if Hugging Face serves a different file. Other models use the hash Hugging Face reports.
 const MODEL_SHA256: Record<string, string> = {
@@ -26,6 +27,9 @@ const MODEL_DIRS = [
 // Desktop starts with a minimal PATH that misses Homebrew.
 const BINARY_DIRS = ["/opt/homebrew/bin", "/usr/local/bin"];
 const TIMEOUT_MS = 120_000;
+// Trailing-silence pad kept when trimming before transcription: long enough
+// to protect a soft word ending from the cut.
+const SILENCE_PAD_MS = 300;
 
 // Windows runtime: the official ggml-org/whisper.cpp release with prebuilt CPU binaries.
 // Only "b"-tagged CI releases currently bundle Windows assets; bump the tag when that changes.
@@ -294,9 +298,25 @@ export async function transcribe(
   let code: number | null = null;
   let stdout = "";
   let stderr = "";
+  let trim = "trim=?";
   try {
     assertWav(wav);
-    fs.writeFileSync(file, wav);
+    // Trailing-silence trim: whisper hallucinates words over long silent
+    // stretches (a stray "you" appended after the real transcript), so only
+    // the audio plus a short pad gets decoded. A WAV with no sound above the
+    // gate skips whisper entirely: the empty result makes the window report
+    // no speech (or keep a live draft), instead of decoding silence.
+    const trimmed = trimTrailingSilence(
+      wav,
+      SOUND_LEVEL,
+      Math.round((SILENCE_PAD_MS * SAMPLE_RATE) / 1000),
+    );
+    if (trimmed === undefined) {
+      trim = "trim=no sound";
+      return "";
+    }
+    trim = `trim=${(trimmed.keptSamples / SAMPLE_RATE).toFixed(1)}s of ${(trimmed.totalSamples / SAMPLE_RATE).toFixed(1)}s`;
+    fs.writeFileSync(file, trimmed.wav);
     const args = [
       "-m",
       input.model,
@@ -317,13 +337,14 @@ export async function transcribe(
       throw new Error(stderr.trim().split("\n").pop() || `whisper-cli exited (${code})`);
     return parseWhisperOutput(stdout);
   } finally {
-    // Trailing-word diagnostics: keep the audio and the raw model output of
-    // every run so a repro can be replayed by hand (docs/debugging.md).
-    // Best effort and wrapped, so the temp dir is always cleaned up.
+    // Trailing-word diagnostics: keep the original audio and the raw model
+    // output of every run so a repro can be replayed by hand
+    // (docs/debugging.md). Best effort and wrapped, so the temp dir is
+    // always cleaned up.
     try {
-      const kept = saveWav(file, label);
+      const kept = saveWav(wav, label);
       logTranscript([
-        `cli ${label} ${Date.now() - started} ms exit=${String(code)}`,
+        `cli ${label} ${Date.now() - started} ms exit=${String(code)} ${trim}`,
         `  model=${input.model}`,
         `  language=${input.language}`,
         `  binary=${input.binary}`,

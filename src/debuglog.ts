@@ -38,10 +38,10 @@ export function debugDir(): string | undefined {
 // Filesystem-safe, sortable timestamp: 2026-12-07T142233.
 const stamp = () => new Date().toISOString().slice(0, 19).replaceAll(":", "");
 
-// Copies a finished recording into the debug dir as <stamp>-<label>.wav and
-// prunes the oldest beyond KEEP_WAVS. Returns the kept path, or undefined
-// when diagnostics cannot run.
-export function saveWav(source: string, label: string): string | undefined {
+// Writes a recording into the debug dir as <stamp>-<label>.wav and prunes
+// the oldest beyond KEEP_WAVS. Returns the kept path, or undefined when
+// diagnostics cannot run.
+export function saveWav(wav: Uint8Array, label: string): string | undefined {
   try {
     const dir = debugDir();
     if (dir === undefined) return undefined;
@@ -49,7 +49,7 @@ export function saveWav(source: string, label: string): string | undefined {
     const base = path.join(dir, `${stamp()}-${label}`);
     let target = `${base}.wav`;
     for (let n = 2; fs.existsSync(target); n++) target = `${base}-${n}.wav`;
-    fs.copyFileSync(source, target);
+    fs.writeFileSync(target, wav);
     const wavs = fs
       .readdirSync(dir)
       .filter((name) => name.endsWith(".wav"))

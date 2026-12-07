@@ -29,9 +29,7 @@ test("the env override relocates the debug dir", () => {
 
 test("saveWav keeps the last 20 recordings and prunes the rest", () => {
   withDebugDir((dir) => {
-    // Source lives in the dir but without a .wav name so pruning ignores it.
-    const source = path.join(dir, "source");
-    fs.writeFileSync(source, "RIFF....WAVE");
+    const source = Uint8Array.from([1, 2, 3, 4, 5]);
     for (let i = 0; i < 22; i++) {
       const kept = saveWav(source, `t${String(i).padStart(2, "0")}`);
       assert.ok(kept !== undefined);
@@ -45,7 +43,7 @@ test("saveWav keeps the last 20 recordings and prunes the rest", () => {
     assert.ok(wavs.some((name) => name.includes("t21")));
     // The copies carry the audio bytes.
     const newest = wavs.find((name) => name.includes("t21"));
-    assert.equal(fs.readFileSync(path.join(dir, newest ?? ""), "utf8"), "RIFF....WAVE");
+    assert.deepEqual(new Uint8Array(fs.readFileSync(path.join(dir, newest ?? ""))), source);
   });
 });
 
@@ -79,7 +77,7 @@ test("diagnostics swallow failures instead of throwing", () => {
     const blocker = path.join(dir, "blocker");
     fs.writeFileSync(blocker, "");
     process.env.OPENCODE_DICTATION_DEBUG_DIR = path.join(blocker, "debug");
-    assert.equal(saveWav(path.join(dir, "source"), "final"), undefined);
+    assert.equal(saveWav(Uint8Array.from([1, 2, 3, 4]), "final"), undefined);
     assert.doesNotThrow(() => logTranscript(["x"]));
     assert.equal(fs.existsSync(path.join(dir, "transcribe.log")), false);
   });

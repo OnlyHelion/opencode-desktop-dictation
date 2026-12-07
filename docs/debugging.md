@@ -24,11 +24,11 @@ Temporary diagnostics for the trailing-word bug (transcripts occasionally gain a
 appends the raw model output to a log, so a repro can be replayed by hand. Best
 effort and bounded; it never blocks dictation.
 
-| Artifact         | Where                                                                                                                                                                                                      |
-| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Debug dir        | `%LOCALAPPDATA%\opencode-dictation\debug`; override with `OPENCODE_DICTATION_DEBUG_DIR`.                                                                                                                   |
-| `transcribe.log` | One entry per CLI run (label, duration, exit code, model, language, kept WAV path, raw stdout/stderr, parsed text) plus one entry per live-chunk server result. Rotates to `transcribe.log.old` past 8 MB. |
-| `*.wav`          | The last 20 recordings kept, named `<timestamp>-<label>.wav` (`final` = final pass, `chunk` = live-chunk CLI fallback).                                                                                    |
+| Artifact         | Where                                                                                                                                                                                                                  |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Debug dir        | `%LOCALAPPDATA%\opencode-dictation\debug`; override with `OPENCODE_DICTATION_DEBUG_DIR`.                                                                                                                               |
+| `transcribe.log` | One entry per CLI run (label, duration, exit code, trim stats, model, language, kept WAV path, raw stdout/stderr, parsed text) plus one entry per live-chunk server result. Rotates to `transcribe.log.old` past 8 MB. |
+| `*.wav`          | The last 20 recordings kept - the original audio, before the trailing-silence trim - named `<timestamp>-<label>.wav` (`final` = final pass, `chunk` = live-chunk CLI fallback).                                        |
 
 The window-side companion line ("final pass empty; kept live draft") lands in
 `renderer.log` (see Logs above); together they show whether a stray word came
@@ -42,7 +42,19 @@ whisper-cli.exe -m <model .bin path> -f <kept .wav> -l <language> -np -nt -t 16
 
 The log and WAVs contain dictation audio and text. This is temporary diagnostic
 code (`src/debuglog.ts` plus its call sites in `whisper.ts` and `gui.tsx`):
-remove it once the bug is confirmed and fixed.
+remove it once the trailing-silence trim fix below is confirmed in the field.
+
+## The trailing-silence trim
+
+whisper hallucinates words over long silent stretches: a recording of speech
+followed by ~30 s of silence transcribes as "... review. you" with the pinned
+small.en model, while 10 s of trailing silence stays clean. No decoder flag
+suppresses it (`-sns`, `-nth`, `-nf` were all tested). So `transcribe()` in
+`src/whisper.ts` trims everything after the last sample above `SOUND_LEVEL`
+(keeping a 300 ms pad) before decoding, and skips whisper entirely - returning
+an empty transcript - when a recording holds no sound at all. Live chunks are
+not trimmed: their 3 s windows are too short to trigger the hallucination, and
+the RMS gate already skips silent hops.
 
 ## Reloads
 
