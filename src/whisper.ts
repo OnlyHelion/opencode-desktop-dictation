@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { logTranscript, saveWav } from "./debuglog.ts";
 import { DEFAULT_MODEL, MODELS_URL, isModelPath } from "./settings.ts";
 import { assertWav } from "./wav.ts";
 
@@ -284,10 +285,15 @@ export function parseWhisperOutput(stdout: string): string {
 
 export async function transcribe(
   wav: Uint8Array,
-  input: { binary: string; model: string; language: string },
+  input: { binary: string; model: string; language: string; label?: string },
 ): Promise<string> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-dictation-"));
   const file = path.join(dir, "recording.wav");
+  const started = Date.now();
+  const label = input.label ?? "final";
+  let code: number | null = null;
+  let stdout = "";
+  let stderr = "";
   try {
     assertWav(wav);
     fs.writeFileSync(file, wav);
@@ -303,7 +309,7 @@ export async function transcribe(
       "-t",
       String(whisperThreads()),
     ];
-    const { code, stdout, stderr } = await run(input.binary, args);
+    ({ code, stdout, stderr } = await run(input.binary, args));
     // whisper-cli exits 0 on an unknown language and prints the error instead.
     const languageError = stderr.match(/error: unknown language '([^']+)'/);
     if (languageError) throw new Error(`Unknown whisper language: ${languageError[1]}`);
@@ -311,6 +317,24 @@ export async function transcribe(
       throw new Error(stderr.trim().split("\n").pop() || `whisper-cli exited (${code})`);
     return parseWhisperOutput(stdout);
   } finally {
+    // Trailing-word diagnostics: keep the audio and the raw model output of
+    // every run so a repro can be replayed by hand (docs/debugging.md).
+    // Best effort and wrapped, so the temp dir is always cleaned up.
+    try {
+      const kept = saveWav(file, label);
+      logTranscript([
+        `cli ${label} ${Date.now() - started} ms exit=${String(code)}`,
+        `  model=${input.model}`,
+        `  language=${input.language}`,
+        `  binary=${input.binary}`,
+        `  wav=${kept ?? "(not kept)"}`,
+        `  stdout=${JSON.stringify(stdout)}`,
+        `  stderr=${JSON.stringify(stderr.slice(-4000))}`,
+        `  text=${JSON.stringify(parseWhisperOutput(stdout))}`,
+      ]);
+    } catch {
+      // Never let diagnostics break a transcription.
+    }
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
