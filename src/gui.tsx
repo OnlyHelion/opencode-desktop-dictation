@@ -2,7 +2,6 @@ import { Schema } from "effect";
 import { createSignal, onCleanup } from "solid-js";
 import {
   Command,
-  type Composer,
   ComposerPill,
   type ComposerPillView,
   Ipc,
@@ -12,42 +11,24 @@ import {
   type ToastHandle,
   type ToastOptions,
 } from "@opencode/plugin/gui";
-import { dedupeChunk, SOUND_LEVEL } from "./chunks.ts";
-import { type BrowsedFolder } from "./model-row.ts";
-import { type Chunk, type Recording, record } from "./recorder.ts";
-import {
-  ensureChunkServer,
-  findWhisperServer,
-  stopChunkServer as stopServer,
-  transcribeChunkServer,
-} from "./server.ts";
-import { SettingsView } from "./settings-page.tsx";
-import {
-  DEFAULT_SETTINGS,
-  Settings,
-  isModelPath,
-  resolveInputDeviceId,
-  resolveLanguage,
-  resolveModel,
-} from "./settings.ts";
+import { type Recording, record } from "./recorder.ts";
 import {
   downloadModel,
   downloadRuntime,
-  findModel,
-  findWhisper,
-  listModelFiles,
+  findEngine,
+  findModelBundle,
   modelSize,
+  parakeetThreads,
+  runtimeSize,
   transcribe,
-  whisperThreads,
-} from "./whisper.ts";
-import { MAX_SECONDS } from "./wav.ts";
+} from "./parakeet.ts";
+import { SettingsView } from "./settings-page.tsx";
+import { DEFAULT_SETTINGS, Settings, resolveInputDeviceId } from "./settings.ts";
+import { MAX_SECONDS, SOUND_LEVEL } from "./wav.ts";
 
 // How long the pill shows sound after the last sound.
 const HEARD_MS = 1000;
 const METER_MS = 100;
-// How often the live-dictation tick looks for the next chunk. The recorder
-// only hands out a chunk every HOP_MS (2 s), so this polls.
-const LIVE_MS = 500;
 const MODIFIERS = {
   Meta: "metaKey",
   Control: "ctrlKey",
@@ -65,78 +46,41 @@ type Status =
   | { kind: "transcribing" }
   | { kind: "downloading"; what: string };
 
-// One live-dictation session per recording. The composer text at start is the
-// baseline; chunk transcripts compose into the draft.
-interface LiveSession {
-  recording: Recording;
-  // The composer captured when dictation started: every live write, and the
-  // final replacement, go to this one.
-  composer: Composer;
-  baseline: string;
-  draft: string;
-  // True while a chunk transcription is in flight. The tick skips while busy,
-  // so chunk() is not called and no hop is consumed.
-  busy: boolean;
-  // Set by endLive() so an in-flight chunk never writes after finish()/cancel().
-  done: boolean;
-  toasted: boolean;
-}
-
+// One recording in, one transcript out: the final pass carries only the wav.
 const TranscribeInput = Schema.Struct({
   wav: Schema.Uint8Array,
-  model: Schema.String,
-  language: Schema.String,
 });
 
-// One .bin file in a browsed folder, as listModelFiles() reports it.
-const ModelFileInfo = Schema.Struct({
-  path: Schema.String,
-  name: Schema.String,
-  size: Schema.Number,
+// Presence of the engine runtime and of the fixed speech model bundle, plus
+// the download sizes for the first-run confirmation dialogs. The bundle is
+// fixed: there is no model name to pass around.
+const CheckOutput = Schema.Struct({
+  runtime: Schema.Boolean,
+  model: Schema.Boolean,
+  runtimeSize: Schema.String,
+  modelSize: Schema.String,
+  error: Schema.optional(Schema.String),
 });
 
 const DictationIpc = Ipc.define({
-  id: "opencode-dictation.whisper",
+  id: "opencode-dictation.parakeet",
   methods: {
-    check: {
-      input: Schema.String,
-      output: Schema.Struct({
-        whisper: Schema.Boolean,
-        model: Schema.Boolean,
-        name: Schema.String,
-        size: Schema.String,
-        platform: Schema.String,
-        error: Schema.optional(Schema.String),
-      }),
-    },
-    download: { input: Schema.String },
-    downloadRuntime: { output: Schema.String },
-    // Browse… picks a folder, not a file: the native dialog refuses files over
-    // 20 MB, so the main process lists the folder's .bin models instead.
-    listModels: { input: Schema.String, output: Schema.Array(ModelFileInfo) },
+    check: { output: CheckOutput },
+    downloadRuntime: {},
+    downloadModel: {},
     transcribe: { input: TranscribeInput, output: Schema.String },
-    // Live dictation: one overlapping chunk at a time.
-    transcribeChunk: { input: TranscribeInput, output: Schema.String },
-    // Resident whisper-server control for live chunks. Both return a boolean
-    // the window ignores: any failure just means chunks fall back to the CLI
-    // path, so dictation never breaks because of the server.
-    startChunkServer: {
-      input: Schema.Struct({ model: Schema.String, language: Schema.String }),
-      output: Schema.Boolean,
-    },
-    stopChunkServer: { output: Schema.Boolean },
   },
 });
 
 export default Plugin.define({
-  os: ["macos", "windows"],
+  os: ["windows"],
   stores: {
     settings: Store.global(Settings, DEFAULT_SETTINGS),
     intro: Store.global(Schema.Struct({ seen: Schema.Boolean }), { seen: false }),
   },
 
   setup(ctx) {
-    const whisper = ctx.main(DictationIpc);
+    const engine = ctx.main(DictationIpc);
     const settings = () => ctx.stores.settings.value;
     const recordCommand = `${ctx.id}.record`;
     // The keydown that holds the record shortcut, while it is held.
@@ -145,8 +89,6 @@ export default Plugin.define({
     let busy = false;
     let toast: ToastHandle | undefined;
     let meter: ReturnType<typeof setInterval> | undefined;
-    let live: LiveSession | undefined;
-    let liveTimer: ReturnType<typeof setInterval> | undefined;
     const [status, setStatus] = createSignal<Status>();
 
     const notify = (options: ToastOptions) => {
@@ -178,117 +120,67 @@ export default Plugin.define({
       setStatus(undefined);
     };
 
-    // Stop the chunk timer and mark the session done, so an in-flight chunk
-    // transcription never writes to the composer afterwards. Returns the
-    // session for the final pass; undefined when not live-dictating.
-    const endLive = (): LiveSession | undefined => {
-      clearInterval(liveTimer);
-      liveTimer = undefined;
-      const session = live;
-      live = undefined;
-      if (session) session.done = true;
-      // Fire-and-forget (endLive stays synchronous): the final pass runs on
-      // the CLI path, and the next live session warms a fresh server. When no
-      // session was live this is a no-op on the main side.
-      void whisper.stopChunkServer().catch(() => {});
-      return session;
-    };
-
     const discard = () => {
       recording?.cancel();
-      endLive();
       endRecording();
     };
 
     onCleanup(discard);
 
-    // One live-dictation tick: take the next chunk when the queue is idle.
-    // While a chunk is in flight the tick skips entirely - chunk() is not
-    // called, so the hop is not consumed and the next call covers a wider
-    // window (dedupeChunk repairs the seam).
-    const liveTick = (session: LiveSession) => {
-      if (session.done || session.busy) return;
-      const chunk = session.recording.chunk();
-      if (!chunk) return;
-      session.busy = true;
-      void runChunk(session, chunk);
-    };
-
-    // Transcribe one chunk in the background and fold it into the draft.
-    // Errors: toast at most once per recording, then keep going - a failed
-    // chunk only costs its own words; the final pass still repairs the rest.
-    const runChunk = async (session: LiveSession, chunk: Chunk) => {
-      try {
-        const { model, language } = settings();
-        const text = await whisper.transcribeChunk({ wav: chunk.wav, model, language });
-        // finish()/discard() may have landed while this chunk was in flight.
-        if (session.done || !text) return;
-        const added = dedupeChunk(session.draft, text);
-        if (added === "") return;
-        session.draft = session.draft === "" ? added : `${session.draft} ${added}`;
-        // v1 limitation: setText overwrites any edits the user makes in the
-        // composer mid-dictation. The final pass replaces the whole draft once.
-        session.composer.setText(session.baseline + session.draft);
-      } catch (err) {
-        if (!session.toasted) {
-          session.toasted = true;
-          notify({ title: err instanceof Error ? err.message : String(err), variant: "error" });
-        }
-      } finally {
-        session.busy = false;
-      }
-    };
-
     const recordKeys = () => ctx.keybinds.keybind(recordCommand).join("");
 
-    // True when whisper-cli and the model are ready, after an optional download.
+    // True when the engine runtime and the speech model are ready, after
+    // optional confirmed downloads. Each download is asked for once, shows its
+    // size, and runs behind a progress pill. A decline or a failed download
+    // stops gracefully with a clear message; the next attempt retries (a
+    // failed lookup or extraction leaves nothing behind to trip it up).
     const ready = async () => {
-      const check = await whisper.check(settings().model);
+      const check = await engine.check();
       if (check.error) {
         notify({ title: check.error, variant: "error" });
         return false;
       }
-      if (!check.whisper) {
-        if (check.platform === "darwin") {
+      if (!check.runtime) {
+        const downloaded = await ctx.dialogs.confirm({
+          title: "Download the dictation engine?",
+          description: `Dictation needs the sherpa-onnx runtime (${check.runtimeSize}). It is downloaded once from GitHub releases, checksum-verified, and extracted into your local app data.`,
+          confirm: "Download",
+        });
+        if (!downloaded) {
           notify({
-            title: "whisper-cli not found",
-            description: "Install it with: brew install whisper-cpp",
-            variant: "error",
+            title: "Dictation needs the engine runtime",
+            description:
+              "Nothing was downloaded. Start dictation again and confirm the download to continue.",
           });
           return false;
         }
-        const downloaded = await ctx.dialogs.confirm({
-          title: "Download the whisper.cpp runtime?",
-          description:
-            "Dictation needs whisper-cli. The official CPU build is downloaded once from GitHub releases, checksum-verified, and extracted into your local app data.",
-          confirm: "Download",
-        });
-        if (!downloaded) return false;
-        setStatus({ kind: "downloading", what: "whisper.cpp runtime" });
+        setStatus({ kind: "downloading", what: "engine runtime" });
         try {
-          await whisper.downloadRuntime();
+          await engine.downloadRuntime();
         } finally {
           setStatus(undefined);
         }
-        if (!(await whisper.check(settings().model)).whisper) {
-          notify({
-            title: "whisper-cli not found",
-            description: "The runtime download finished but no usable binary appeared.",
-            variant: "error",
-          });
-          return false;
-        }
+        // downloadRuntime() verifies the binary appeared after extraction and
+        // throws otherwise, so success means the runtime is ready; the model
+        // state from check() is still current.
       }
       if (check.model) return true;
       const confirmed = await ctx.dialogs.confirm({
         title: "Download the speech model?",
-        description: `Dictation needs the ${check.name} whisper model (${check.size}). It is downloaded once from Hugging Face.`,
+        description: `Dictation needs the Parakeet speech model (${check.modelSize}). It is downloaded once from GitHub releases, checksum-verified, and extracted into your local app data.`,
         confirm: "Download",
       });
-      if (!confirmed) return false;
-      setStatus({ kind: "downloading", what: `speech model (${check.size})` });
+      if (!confirmed) {
+        notify({
+          title: "Dictation needs the speech model",
+          description:
+            "Nothing was downloaded. Start dictation again and confirm the download to continue.",
+        });
+        return false;
+      }
+      setStatus({ kind: "downloading", what: `speech model (${check.modelSize})` });
       try {
-        await whisper.download(check.name);
+        await engine.downloadModel();
       } finally {
         setStatus(undefined);
       }
@@ -316,43 +208,20 @@ export default Plugin.define({
       }
       toast?.dismiss();
       startMeter(recording);
-      if (settings().liveDictation) {
-        const session: LiveSession = {
-          recording,
-          composer,
-          baseline: composer.text(),
-          draft: "",
-          busy: false,
-          done: false,
-          toasted: false,
-        };
-        live = session;
-        liveTimer = setInterval(() => liveTick(session), LIVE_MS);
-        // Warm the resident whisper-server so its model load overlaps the
-        // first seconds of speech. Fire-and-forget: the result is ignored
-        // because chunks fall back to the CLI path when the server is not up.
-        const { model, language } = settings();
-        void whisper.startChunkServer({ model, language }).catch(() => {});
-      }
     };
 
     const finish = async (current: Recording) => {
-      // End live dictation first: the chunk timer stops and any in-flight
-      // chunk is forbidden to write to the composer (session.done).
-      const liveSession = endLive();
       endRecording();
       setStatus({ kind: "transcribing" });
       let text: string;
       try {
-        const { model, language } = settings();
-        text = await whisper.transcribe({ wav: await current.stop(), model, language });
+        text = await engine.transcribe({ wav: await current.stop() });
       } finally {
         setStatus(undefined);
       }
       if (!text) {
-        // The final pass heard nothing: in live mode the draft is already in
-        // the composer, so keep it instead of claiming no speech.
-        if (liveSession?.draft) return;
+        // The final pass heard nothing: digital silence decodes to empty text
+        // (verified against the engine), so this is the no-speech case.
         notify({ title: "No speech detected" });
         return;
       }
@@ -375,15 +244,8 @@ export default Plugin.define({
         await client.session.prompt({ sessionID: session.id, text });
         return;
       }
-      if (liveSession) {
-        // Replace the live draft with the final transcript instead of
-        // appending: the final pass repairs the chunk seams.
-        liveSession.composer.setText(liveSession.baseline + text);
-        liveSession.composer.focus();
-      } else {
-        composer.insert(text);
-        composer.focus();
-      }
+      composer.insert(text);
+      composer.focus();
     };
 
     const toggle = async (hold = false) => {
@@ -437,11 +299,11 @@ export default Plugin.define({
       if (recording) void toggle();
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      // While dictating - or while the final pass is still running - a plain Enter
-      // is blocked instead of sent: sending then would ship the raw draft and skip
-      // the cleanup pass that repairs the chunk seams. During the final pass the
-      // recording has already stopped, so here it only blocks the send. The capture
-      // phase keeps the host's own Enter handler off the composer. Shift+Enter stays
+      // While dictating - or while the final pass is still running - a plain
+      // Enter is blocked instead of sent: sending then would ship the composer
+      // before the transcript lands. During the final pass the recording has
+      // already stopped, so here it only blocks the send. The capture phase
+      // keeps the host's own Enter handler off the composer. Shift+Enter stays
       // a newline, and Enter during an IME composition commits the composition.
       if (
         event.key === "Enter" &&
@@ -463,7 +325,8 @@ export default Plugin.define({
       held = event;
       if (!recording) void toggle(true);
     };
-    // macOS sends no keyup for a key released while ⌘ is down, so a released modifier also counts.
+    // A key released while a modifier is held may not deliver its keyup, so a
+    // released modifier also counts.
     const onKeyUp = (event: KeyboardEvent) => {
       if (!held) return;
       const modifier = MODIFIERS[event.key as keyof typeof MODIFIERS];
@@ -481,47 +344,6 @@ export default Plugin.define({
       window.removeEventListener("blur", onBlur);
     });
 
-    // The Browse button behind the Model row. Desktop's native file dialog
-    // refuses selections over 20 MB (its attachment limit), which every whisper
-    // model exceeds, so Browse picks a FOLDER and the main process lists the
-    // .bin files inside it for a second pick in the settings row. Cancelled
-    // folders resolve to undefined; a failed listing toasts and resolves to the
-    // folder with no files, so the row still says where it looked.
-    const browse = (() => {
-      // Captured in a local: ctx.desktop's narrowing does not survive the closure.
-      const desktop = ctx.desktop;
-      if (!desktop) return undefined;
-      return async (): Promise<BrowsedFolder | undefined> => {
-        let folder: string | undefined;
-        try {
-          [folder] = await desktop.pick({
-            directory: true,
-            title: "Choose the folder with your whisper models",
-          });
-        } catch (err) {
-          notify({
-            title: "Could not pick a model folder",
-            description: `${err instanceof Error ? err.message : String(err)}. You can type the model file path in the field instead.`,
-            variant: "error",
-          });
-          return undefined;
-        }
-        if (folder === undefined) return undefined;
-        try {
-          return { folder, files: await whisper.listModels(folder) };
-        } catch (err) {
-          notify({
-            title: "Could not list the folder",
-            // The usual cause right after an update: the window already runs the new
-            // bundle while the server-side plugin still serves the old method set.
-            description: `${err instanceof Error ? err.message : String(err)}. Restart Desktop if this persists.`,
-            variant: "error",
-          });
-          return { folder, files: [] };
-        }
-      };
-    })();
-
     ctx.add(SettingsPage, {
       id: "dictation",
       title: "Dictation",
@@ -530,18 +352,16 @@ export default Plugin.define({
         {
           id: "dictation",
           title: "Dictation",
-          description: "Voice dictation with whisper.cpp",
+          description: "Voice dictation with Parakeet",
           keywords:
-            "voice speech whisper microphone input device auto-send push-to-talk model language",
+            "voice speech parakeet sherpa microphone input device auto-send push-to-talk live dictation",
         },
       ],
       render: () => (
         <SettingsView
           ui={ctx.ui}
-          system={ctx.system}
           settings={ctx.stores.settings}
           keys={() => ctx.keybinds.keybind(recordCommand)}
-          browse={browse}
           notify={(title, description) => notify({ title, description, variant: "success" })}
         />
       ),
@@ -572,130 +392,54 @@ export default Plugin.define({
   },
 
   main(ctx) {
-    let downloading: Promise<void> | undefined;
-
-    // The whisper-cli transcription path, with resolved inputs. Shared by the
-    // final pass and by the live-chunk fallback (no server binary, or the
-    // server failed for this chunk), so resolution happens once per call.
-    const transcribeViaCli = async (
-      wav: Uint8Array,
-      resolved: { modelFile: string; binary: string; language: string },
-    ) => {
-      return transcribe(wav, {
-        binary: resolved.binary,
-        model: resolved.modelFile,
-        language: resolved.language,
-      });
-    };
-
-    // The final pass always runs whisper-cli (never the resident server).
-    const runTranscribe = async (wav: Uint8Array, model: string, language: string) => {
-      const modelFile = findModel(resolveModel(model));
-      const binary = findWhisper();
-      if (!modelFile || !binary) throw new Error("Speech model or whisper-cli missing");
-      return transcribeViaCli(wav, { modelFile, binary, language: resolveLanguage(language) });
-    };
+    // Concurrent calls to the same download share one promise; a failure
+    // clears it so the next attempt retries.
+    let pendingRuntime: Promise<string> | undefined;
+    let pendingModel: Promise<void> | undefined;
 
     ctx.provide(DictationIpc, {
-      check: async (name) => {
+      check: async () => {
         try {
-          const model = resolveModel(name);
-          const found = findModel(model) !== undefined;
-          // A browsed path that no longer exists is a settings problem, not a
-          // missing download: left to fall through, the size lookup would fail with
-          // a confusing Hugging Face error, so report a clear not-found error instead.
-          if (!found && isModelPath(model)) throw new Error(`Model file not found: ${model}`);
+          const runtime = findEngine() !== undefined;
+          const model = findModelBundle() !== undefined;
           return {
-            whisper: findWhisper() !== undefined,
-            model: found,
-            name: model,
-            size: found ? "" : await modelSize(model),
-            platform: process.platform,
+            runtime,
+            model,
+            // Sizes only for what is missing: the dialogs show them, and a
+            // failed lookup surfaces as a readable error the next attempt
+            // retries (the memoized lookups clear themselves on failure).
+            runtimeSize: runtime ? "" : await runtimeSize(),
+            modelSize: model ? "" : await modelSize(),
           };
         } catch (err) {
-          const error = err instanceof Error ? err.message : String(err);
           return {
-            whisper: false,
+            runtime: false,
             model: false,
-            name: "",
-            size: "",
-            platform: process.platform,
-            error,
+            runtimeSize: "",
+            modelSize: "",
+            error: err instanceof Error ? err.message : String(err),
           };
         }
       },
 
-      downloadRuntime: async () => downloadRuntime(),
-
-      listModels: async (dir) => listModelFiles(dir),
-
-      download: async (name) => {
-        const model = resolveModel(name);
-        // A browsed model is a local file, not a Hugging Face name: there is
-        // nothing to download for it. check() already errors before ready()
-        // could offer a download, so this is a guard against a direct call.
-        if (isModelPath(model)) throw new Error(`Cannot download a local model file: ${model}`);
-        downloading ??= downloadModel(model).finally(() => (downloading = undefined));
-        await downloading;
+      downloadRuntime: async () => {
+        pendingRuntime ??= downloadRuntime().finally(() => (pendingRuntime = undefined));
+        await pendingRuntime;
       },
 
-      transcribe: async ({ wav, model, language }) => runTranscribe(wav, model, language),
-
-      // Live chunks prefer the resident whisper-server (the model stays
-      // loaded across chunks). A server failure drops this chunk to the CLI path,
-      // and the module stays poisoned for the rest of the session (server.ts
-      // already killed the slot), so later chunks go straight to CLI instead of
-      // stalling on a retry. The stopChunkServer() call in the window's endLive()
-      // resets it for the next session.
-      transcribeChunk: async ({ wav, model, language }) => {
-        const modelFile = findModel(resolveModel(model));
-        const binary = findWhisper();
-        if (!modelFile || !binary) throw new Error("Speech model or whisper-cli missing");
-        const resolvedLanguage = resolveLanguage(language);
-        const serverBinary = findWhisperServer();
-        if (serverBinary !== undefined) {
-          try {
-            await ensureChunkServer({
-              binary: serverBinary,
-              model: modelFile,
-              language: resolvedLanguage,
-              threads: whisperThreads(),
-            });
-            return await transcribeChunkServer(wav);
-          } catch {
-            // No stopServer() here on purpose: it would clear the poison and
-            // make every later chunk retry (and stall on) a broken server.
-            // The chunk simply falls through to the CLI path below.
-          }
-        }
-        return transcribeViaCli(wav, { modelFile, binary, language: resolvedLanguage });
+      downloadModel: async () => {
+        pendingModel ??= downloadModel().finally(() => (pendingModel = undefined));
+        await pendingModel;
       },
 
-      // Warm-up for a live session: the window fires this and ignores the
-      // result. false on any failure (no server binary, no model, invalid
-      // settings) just means chunks fall back to the CLI path - never throw.
-      startChunkServer: async ({ model, language }) => {
-        try {
-          const serverBinary = findWhisperServer();
-          const modelFile = findModel(resolveModel(model));
-          if (serverBinary === undefined || modelFile === undefined) return false;
-          await ensureChunkServer({
-            binary: serverBinary,
-            model: modelFile,
-            language: resolveLanguage(language),
-            threads: whisperThreads(),
-          });
-          return true;
-        } catch {
-          return false;
-        }
-      },
-
-      // Clears the slot and the poison flag; safe to call anytime, so it
-      // cannot throw and the window never needs the boolean it gets back.
-      stopChunkServer: () => {
-        stopServer();
-        return true;
+      // The final pass. The window's ready() gates on presence, so the
+      // missing-install case is a backstop with a readable message.
+      transcribe: async ({ wav }) => {
+        const binary = findEngine();
+        const modelDir = findModelBundle();
+        if (binary === undefined || modelDir === undefined)
+          throw new Error("Dictation engine or speech model missing");
+        return transcribe(wav, { binary, modelDir, threads: parakeetThreads() });
       },
     });
   },

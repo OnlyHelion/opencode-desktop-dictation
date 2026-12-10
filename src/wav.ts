@@ -4,7 +4,12 @@ const HEADER_BYTES = 44;
 // Slack for decoder padding past the recording limit.
 const MAX_BYTES = HEADER_BYTES + (MAX_SECONDS + 10) * SAMPLE_RATE * 2;
 
-// Accepts only what encodeWav writes, so whisper-cli never parses anything else.
+// RMS above this counts as sound: the composer pill's heard indicator uses it
+// (silence with noise suppression stays well below). The live dictation's
+// chunk gating is gone; the meter is the only reader.
+export const SOUND_LEVEL = 0.01;
+
+// Accepts only what encodeWav writes, so the engine never parses anything else.
 export function assertWav(bytes: Uint8Array) {
   if (bytes.length > MAX_BYTES) throw new Error(`Recording too long (max ${MAX_SECONDS / 60} min)`);
   if (bytes.length < HEADER_BYTES) throw new Error("Invalid WAV");
@@ -23,63 +28,7 @@ export function assertWav(bytes: Uint8Array) {
   if (!valid) throw new Error("Invalid WAV");
 }
 
-export interface TrimResult {
-  wav: Uint8Array;
-  keptSamples: number;
-  totalSamples: number;
-}
-
-// Trims trailing silence: cuts everything after the last sample above
-// `threshold` (normalized 0-1 amplitude), keeping `padSamples` samples of
-// audio past it. whisper hallucinates words over long silent stretches (a
-// stray "you" appended after the real transcript), so the final pass trims
-// before decoding. Returns undefined when the WAV holds no sample above the
-// threshold: there is nothing to transcribe. The input must have passed
-// assertWav; the result is a fresh buffer that also passes assertWav.
-export function trimTrailingSilence(
-  wav: Uint8Array,
-  threshold: number,
-  padSamples: number,
-): TrimResult | undefined {
-  const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
-  const ascii = (offset: number) => String.fromCharCode(...wav.subarray(offset, offset + 4));
-  // Scan chunks so an inserted chunk cannot desynchronize the data lookup,
-  // even though encodeWav writes one canonical 44-byte header.
-  let dataChunk = -1;
-  let dataOffset = -1;
-  let dataSize = 0;
-  for (let i = 12; i + 8 <= wav.length;) {
-    const id = ascii(i);
-    const size = view.getUint32(i + 4, true);
-    if (id === "data") {
-      dataChunk = i;
-      dataOffset = i + 8;
-      dataSize = size;
-    }
-    i += 8 + size + (size % 2);
-  }
-  if (dataChunk < 0) return undefined;
-  const limit = Math.min(dataOffset + dataSize, wav.length);
-  const totalSamples = Math.floor((limit - dataOffset) / 2);
-  let lastLoud = -1;
-  for (let p = limit - 2; p >= dataOffset; p -= 2) {
-    if (Math.abs(view.getInt16(p, true)) / 32768 > threshold) {
-      lastLoud = p + 2;
-      break;
-    }
-  }
-  if (lastLoud < 0) return undefined;
-  const end = Math.min(lastLoud + padSamples * 2, limit);
-  const out = new Uint8Array(dataOffset + (end - dataOffset));
-  out.set(wav.subarray(0, dataOffset));
-  out.set(wav.subarray(dataOffset, end), dataOffset);
-  const outView = new DataView(out.buffer);
-  outView.setUint32(4, out.length - 8, true);
-  outView.setUint32(dataChunk + 4, end - dataOffset, true);
-  return { wav: out, keptSamples: Math.floor((end - dataOffset) / 2), totalSamples };
-}
-
-// 16-bit PCM mono WAV, the input whisper.cpp expects.
+// 16-bit PCM mono WAV, the input the dictation engine expects.
 export function encodeWav(samples: Float32Array, sampleRate = SAMPLE_RATE): Uint8Array {
   const bytes = new Uint8Array(44 + samples.length * 2);
   const view = new DataView(bytes.buffer);
