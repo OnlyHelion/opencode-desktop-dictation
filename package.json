@@ -1,15 +1,15 @@
 {
   "name": "opencode-dictation",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "private": true,
-  "description": "Local voice dictation for OpenCode Desktop on macOS and Windows, with whisper.cpp.",
-  "homepage": "https://github.com/qonto/opencode-dictation#readme",
-  "bugs": "https://github.com/qonto/opencode-dictation/issues",
+  "description": "Local voice dictation for OpenCode Desktop on Windows, with Parakeet (sherpa-onnx).",
+  "homepage": "https://github.com/OnlyHelion/opencode-voice-dictation#readme",
+  "bugs": "https://github.com/OnlyHelion/opencode-voice-dictation/issues",
   "license": "MIT",
   "author": "Qonto",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/qonto/opencode-dictation.git"
+    "url": "git+https://github.com/OnlyHelion/opencode-voice-dictation.git"
   },
   "files": [
     "dist"
