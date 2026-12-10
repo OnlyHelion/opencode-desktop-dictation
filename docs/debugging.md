@@ -17,29 +17,12 @@ Learned on Desktop 2.4.5.
 - The toast "Desktop IPC handler failed" is Desktop's IPC client hiding a crash. The real
   error is on `err.cause`.
 
-## The trailing-silence trim
-
-whisper hallucinates words over long silent stretches: a recording of speech
-followed by ~30 s of silence transcribes as "... review. you" with the pinned
-small.en model, while 10 s of trailing silence stays clean. No decoder flag
-suppresses it (`-sns`, `-nth`, `-nf` were all tested). So `transcribe()` in
-`src/whisper.ts` trims everything after the last sample above `SOUND_LEVEL`
-(keeping a 300 ms pad) before decoding, and skips whisper entirely - returning
-an empty transcript - when a recording holds no sound at all. Live chunks are
-not trimmed: their 3 s windows are too short to trigger the hallucination, and
-the RMS gate already skips silent hops.
-
 ## Reloads
 
 - Writing `dist/gui-experimental.cjs` hot-reloads the window side.
 - The server-side plugin reloads separately when its watcher sees a git change, such as
   a commit. Until then a new Ipc method fails with "no method '<name>'". Commit, or
   restart Desktop, before testing a new method.
-
-## Host limits that shaped the code
-
-- `desktop.pick` refuses selected files over 20 MB, which rules out every whisper model.
-  So Browse picks a folder and main lists its `.bin` files.
 
 ## Reading the host's UI
 

@@ -1,6 +1,6 @@
 # AGENTS.md - opencode-dictation
 
-OpenCode Desktop GUI plugin, macOS and Windows, whisper.cpp only. No TUI part, no LLM.
+OpenCode Desktop GUI plugin, Windows-only, Parakeet TDT 0.6b v3 via sherpa-onnx. No TUI part, no LLM.
 
 ## Key invariants
 
@@ -11,15 +11,19 @@ OpenCode Desktop GUI plugin, macOS and Windows, whisper.cpp only. No TUI part, n
   install (anomalyco/opencode#49704).
 - `setup` runs in each window: recording (`getUserMedia`, WAV encoding) lives
   there. `main` runs in the Electron main process: file, network and
-  `whisper-cli` work lives there.
-- The Ipc id must start with the package name: `opencode-dictation.whisper`.
-- Desktop's PATH is minimal, so `whisper-cli` is looked up in Homebrew dirs too.
-  On Windows the managed runtime dir (`%LOCALAPPDATA%\opencode-dictation\bin`,
-  auto-downloaded from the pinned ggml-org release and checksum-verified) is
-  checked first, and `whisper-cli.exe` is the binary name.
+  `sherpa-onnx` engine work lives there.
+- The Ipc id must start with the package name: `opencode-dictation.parakeet`.
+- Windows-only: `Plugin.define` gates on `os: ["windows"]`; there are no macOS
+  code paths. Desktop's PATH is minimal, so the engine binary
+  (`sherpa-onnx-offline.exe`) is looked up in the managed runtime dir
+  (`%LOCALAPPDATA%\opencode-dictation\sherpa`, auto-downloaded from the pinned
+  sherpa-onnx release and checksum-verified) first, then PATH. The fixed
+  Parakeet model bundle lives in `%LOCALAPPDATA%\opencode-dictation\models` -
+  deliberately NOT the legacy whisper runtime dir (`...\bin`).
 - Settings live in plugin storage (`Store.global`) and are edited in Settings →
-  Dictation. `opencode.jsonc` options are not read. The window passes model and
-  language on each Ipc call, and main validates them again.
+  Dictation. `opencode.jsonc` options are not read. The engine is one fixed
+  bundle: the window passes only the recording on each Ipc call - there is no
+  model or language to pass.
 
 ## Scripts
 
@@ -51,7 +55,7 @@ When something fails in Desktop (a toast, no transcript, a layout bug), read
 
 ### Issue tracker
 
-GitHub Issues on the fork `OnlyHelion/opencode-dictation`. This clone's `gh` resolves to the upstream qonto repo, so always pass `--repo OnlyHelion/opencode-dictation`. See `docs/agents/issue-tracker.md`.
+GitHub Issues on `OnlyHelion/opencode-voice-dictation` (the project's own repo; migrated from the fork 2026-12-10, spec = issue #1). `origin` is the new repo, but bare `gh` here still resolves to the old fork, so always pass `--repo OnlyHelion/opencode-voice-dictation` explicitly. See `docs/agents/issue-tracker.md`. Active work: read `docs/ledgers/parakeet-backend.md`.
 
 ### Triage labels
 
