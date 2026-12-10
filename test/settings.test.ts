@@ -1,55 +1,46 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { Schema } from "effect";
 
 import {
-  DEFAULT_MODEL,
   DEFAULT_SETTINGS,
+  Settings,
   cleanDeviceLabel,
   dedupeAudioInputs,
-  isModel,
-  isModelPath,
-  isModelSetting,
   resolveInputDeviceId,
-  resolveModel,
   stripRoleTag,
 } from "../src/settings.ts";
 
-test("isModelPath accepts absolute .bin paths in either OS form", () => {
-  assert.ok(isModelPath("C:\\Users\\tonyc\\models\\ggml-small.en.bin"));
-  assert.ok(isModelPath("C:/Users/tonyc/models/ggml-small.en.bin"));
-  assert.ok(isModelPath("/home/tonyc/models/ggml-small.en.bin"));
+test("the default settings keep the live toggle and drop model and language", () => {
+  // The engine is one fixed bundle: there is no model to pick and no language
+  // to set (Parakeet v3 auto-detects its 25 languages). The live toggle stays
+  // as an inert placeholder for a future remake.
+  assert.deepEqual(DEFAULT_SETTINGS, {
+    autoSend: false,
+    liveDictation: false,
+    pushToTalk: false,
+    inputDeviceId: "",
+  });
 });
 
-test("isModelPath requires the .bin suffix and an absolute form", () => {
-  assert.ok(!isModelPath("C:\\models\\small.en"));
-  assert.ok(!isModelPath("/models/small.en.bin.txt"));
-  assert.ok(!isModelPath("models/ggml-small.en.bin"));
-  assert.ok(!isModelPath("./ggml-small.en.bin"));
-  assert.ok(!isModelPath("C:models\\ggml-small.en.bin"));
-  assert.ok(!isModelPath("small.en"));
-});
-
-test("isModel and isModelPath reject each other's values", () => {
-  assert.ok(!isModel("C:\\models\\ggml-small.en.bin"));
-  assert.ok(!isModel("/models/ggml-small.en.bin"));
-  assert.ok(!isModelPath("small.en"));
-  assert.ok(!isModelPath("large-v3-turbo-q5_0"));
-});
-
-test("isModelSetting accepts names and paths, rejects everything else", () => {
-  assert.ok(isModelSetting("small.en"));
-  assert.ok(isModelSetting("large-v3-turbo-q5_0"));
-  assert.ok(isModelSetting("C:\\models\\ggml-small.en.bin"));
-  assert.ok(isModelSetting("/usr/local/share/whisper-cpp/models/ggml-tiny.bin"));
-  assert.ok(!isModelSetting("models/ggml-small.en.bin"));
-  assert.ok(!isModelSetting("small en.bin"));
-  assert.ok(!isModelSetting(""));
-});
-
-test("resolveModel passes an absolute path through unchanged", () => {
-  assert.equal(resolveModel("C:\\models\\ggml-small.en.bin"), "C:\\models\\ggml-small.en.bin");
-  assert.equal(resolveModel("/models/ggml-tiny.bin"), "/models/ggml-tiny.bin");
-  assert.equal(resolveModel(undefined), DEFAULT_MODEL);
+test("stored whisper-era keys are ignored without a migration step", () => {
+  // The schema library ignores excess keys (verified against effect 4.0.6),
+  // so a whisper-era stored model/language value must not break loading the
+  // shrunk schema: users keep their auto-send, push-to-talk and mic choice.
+  const decoded = Schema.decodeUnknownSync(Settings)({
+    autoSend: true,
+    liveDictation: true,
+    pushToTalk: true,
+    inputDeviceId: "mic-1",
+    model: "small.en",
+    language: "fr",
+  });
+  assert.deepEqual(decoded, {
+    autoSend: true,
+    liveDictation: true,
+    pushToTalk: true,
+    inputDeviceId: "mic-1",
+  });
 });
 
 test("the input device defaults to the system default mic", () => {
