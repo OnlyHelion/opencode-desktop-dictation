@@ -12,6 +12,7 @@ import {
   clampThreads,
   formatSize,
   hasModelFiles,
+  modelFilesIn,
   parseSherpaOutput,
   transcribe,
   writeVerified,
@@ -84,6 +85,37 @@ test("builds the verified sherpa-onnx-offline flag set", () => {
   ]);
 });
 
+test("modelFilesIn joins the four bundle files under a directory", () => {
+  // The four paths travel together as one ModelBundle; the join is pure, so
+  // the composition is testable without a model install.
+  assert.deepEqual(modelFilesIn("C:\\models"), {
+    tokens: "C:\\models\\tokens.txt",
+    encoder: "C:\\models\\encoder.int8.onnx",
+    decoder: "C:\\models\\decoder.int8.onnx",
+    joiner: "C:\\models\\joiner.int8.onnx",
+  });
+});
+
+test("a ModelBundle spreads into the engine args as one", () => {
+  // The spread happens in one place (transcribe); this pins the composition:
+  // bundle fields + threads + wav produce the verified flag set.
+  const args = buildEngineArgs({
+    ...modelFilesIn("C:\\models"),
+    threads: 4,
+    wav: "C:\\tmp\\recording.wav",
+  });
+  assert.deepEqual(args, [
+    "--print-args=false",
+    "--tokens=C:\\models\\tokens.txt",
+    "--encoder=C:\\models\\encoder.int8.onnx",
+    "--decoder=C:\\models\\decoder.int8.onnx",
+    "--joiner=C:\\models\\joiner.int8.onnx",
+    "--model-type=nemo_transducer",
+    "--num-threads=4",
+    "C:\\tmp\\recording.wav",
+  ]);
+});
+
 test("model-bundle discovery needs all four files of the fixed bundle", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dictation-test-"));
   try {
@@ -140,7 +172,11 @@ test("transcribe reports a missing engine binary readably", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dictation-test-"));
   try {
     await assert.rejects(
-      transcribe(wav, { binary: "definitely-not-an-engine-binary", modelDir: dir, threads: 1 }),
+      transcribe(wav, {
+        binary: "definitely-not-an-engine-binary",
+        model: modelFilesIn(dir),
+        threads: 1,
+      }),
       /Engine binary not found/,
     );
   } finally {
