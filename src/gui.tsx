@@ -11,7 +11,7 @@ import {
   type ToastHandle,
   type ToastOptions,
 } from "@opencode/plugin/gui";
-import { type Recording, record } from "./recorder.ts";
+import { type Recording, SOUND_LEVEL, record } from "./recorder.ts";
 import {
   downloadModel,
   downloadRuntime,
@@ -24,7 +24,7 @@ import {
 } from "./parakeet.ts";
 import { SettingsView } from "./settings-page.tsx";
 import { DEFAULT_SETTINGS, Settings, resolveInputDeviceId } from "./settings.ts";
-import { MAX_SECONDS, SOUND_LEVEL } from "./wav.ts";
+import { MAX_SECONDS } from "./wav.ts";
 
 // How long the pill shows sound after the last sound.
 const HEARD_MS = 1000;
