@@ -4,11 +4,6 @@ export const HEADER_BYTES = 44;
 // Slack for decoder padding past the recording limit.
 const MAX_BYTES = HEADER_BYTES + (MAX_SECONDS + 10) * SAMPLE_RATE * 2;
 
-// RMS above this counts as sound: the composer pill's heard indicator uses it
-// (silence with noise suppression stays well below). The live dictation's
-// chunk gating is gone; the meter is the only reader.
-export const SOUND_LEVEL = 0.01;
-
 // Accepts only what encodeWav writes, so the engine never parses anything else.
 export function assertWav(bytes: Uint8Array) {
   if (bytes.length > MAX_BYTES) throw new Error(`Recording too long (max ${MAX_SECONDS / 60} min)`);

@@ -83,6 +83,27 @@ export const MODEL_FILE_NAMES = {
   joiner: "joiner.int8.onnx",
 } as const;
 
+// The four files travel together as one bundle: full paths under a model
+// directory, handed out by findModelBundle() and consumed whole downstream.
+export interface ModelBundle {
+  tokens: string;
+  encoder: string;
+  decoder: string;
+  joiner: string;
+}
+
+// The four bundle files under `dir`, as full paths. Pure path joining, so the
+// composition is testable without a model install; exported for unit tests
+// like clampThreads.
+export function modelFilesIn(dir: string): ModelBundle {
+  return {
+    tokens: path.join(dir, MODEL_FILE_NAMES.tokens),
+    encoder: path.join(dir, MODEL_FILE_NAMES.encoder),
+    decoder: path.join(dir, MODEL_FILE_NAMES.decoder),
+    joiner: path.join(dir, MODEL_FILE_NAMES.joiner),
+  };
+}
+
 const MODEL_FILES = Object.values(MODEL_FILE_NAMES);
 
 // True when `dir` holds every file of the model bundle as a regular file.
@@ -99,8 +120,8 @@ export function hasModelFiles(dir: string): boolean {
 }
 
 // The installed model bundle, or undefined when it is missing or incomplete.
-export function findModelBundle(): string | undefined {
-  return hasModelFiles(MODELS_DIR) ? MODELS_DIR : undefined;
+export function findModelBundle(): ModelBundle | undefined {
+  return hasModelFiles(MODELS_DIR) ? modelFilesIn(MODELS_DIR) : undefined;
 }
 
 // Pinned releases: the runtime tag and the project model-release tag. Both
@@ -212,39 +233,45 @@ async function extract(archive: string, dir: string): Promise<void> {
     throw new Error(`Extraction failed: ${extracted.stderr.trim().split("\n").pop()}`);
 }
 
+// One download+verify+extract for both tarballs: create the target dir, stage
+// the download under a temp dir, verify size+sha256 against the release API's
+// report, extract into the target, then run the caller's post-extraction
+// check. The staging dir is removed on every exit path.
+async function downloadAndExtract<T>(
+  asset: ReleaseAsset,
+  what: string,
+  dir: string,
+  afterExtract: () => T,
+): Promise<T> {
+  fs.mkdirSync(dir, { recursive: true });
+  const staging = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-dictation-"));
+  const archive = path.join(staging, asset.name);
+  try {
+    await downloadVerified(asset, archive, what);
+    await extract(archive, dir);
+    return afterExtract();
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
+}
+
 // Downloads and extracts the runtime into RUNTIME_DIR; returns the engine
 // binary the extraction produced.
 export async function downloadRuntime(): Promise<string> {
-  const asset = await runtimeAsset();
-  fs.mkdirSync(RUNTIME_DIR, { recursive: true });
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-dictation-"));
-  const archive = path.join(dir, asset.name);
-  try {
-    await downloadVerified(asset, archive, "Runtime");
-    await extract(archive, RUNTIME_DIR);
+  return downloadAndExtract(await runtimeAsset(), "Runtime", RUNTIME_DIR, () => {
     const binary = findEngine();
     if (!binary) throw new Error(`${ENGINE_BINARY} not found after extraction`);
     return binary;
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+  });
 }
 
 // Downloads and extracts the model bundle into MODELS_DIR. The bundle is
 // fixed: there is nothing to name and no model picker.
 export async function downloadModel(): Promise<void> {
-  const asset = await modelAsset();
-  fs.mkdirSync(MODELS_DIR, { recursive: true });
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-dictation-"));
-  const archive = path.join(dir, asset.name);
-  try {
-    await downloadVerified(asset, archive, "Speech model");
-    await extract(archive, MODELS_DIR);
+  await downloadAndExtract(await modelAsset(), "Speech model", MODELS_DIR, () => {
     if (!hasModelFiles(MODELS_DIR))
       throw new Error("Speech model files not found after extraction");
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+  });
 }
 
 // Writes `source` to `file`, and rejects unless its size and sha256 match the
@@ -327,11 +354,7 @@ export function parakeetThreads(): number {
 // The model type must be nemo_transducer: the help text lists only "transducer",
 // but the generic type crashes on this bundle (missing vocab_size metadata)
 // while nemo_transducer single-loads it (~1.3 s vs ~2.5 s).
-export interface EngineArgs {
-  tokens: string;
-  encoder: string;
-  decoder: string;
-  joiner: string;
+export interface EngineArgs extends ModelBundle {
   threads: number;
   wav: string;
 }
@@ -449,7 +472,7 @@ export function hasDecodableSamples(wav: Uint8Array): boolean {
 // silence).
 export async function transcribe(
   wav: Uint8Array,
-  input: { binary: string; modelDir: string; threads: number },
+  input: { binary: string; model: ModelBundle; threads: number },
 ): Promise<string> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-dictation-"));
   const file = path.join(dir, "recording.wav");
@@ -459,14 +482,8 @@ export async function transcribe(
     // the empty transcript the window already shows as "No speech detected".
     if (!hasDecodableSamples(wav)) return "";
     fs.writeFileSync(file, wav);
-    const args = buildEngineArgs({
-      tokens: path.join(input.modelDir, MODEL_FILE_NAMES.tokens),
-      encoder: path.join(input.modelDir, MODEL_FILE_NAMES.encoder),
-      decoder: path.join(input.modelDir, MODEL_FILE_NAMES.decoder),
-      joiner: path.join(input.modelDir, MODEL_FILE_NAMES.joiner),
-      threads: input.threads,
-      wav: file,
-    });
+    // The bundle spreads into the engine args here, the one spread site.
+    const args = buildEngineArgs({ ...input.model, threads: input.threads, wav: file });
     const { code, stdout, stderr } = await run(
       input.binary,
       args,
