@@ -36,6 +36,10 @@ const MODIFIERS = {
   Shift: "shiftKey",
 } as const;
 
+// Shared by both first-run download declines: the runtime and the model.
+const DECLINE_DESCRIPTION =
+  "Nothing was downloaded. Start dictation again and confirm the download to continue.";
+
 const formatElapsed = (ms: number) => {
   const seconds = Math.floor(ms / 1000);
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
@@ -149,8 +153,7 @@ export default Plugin.define({
         if (!downloaded) {
           notify({
             title: "Dictation needs the engine runtime",
-            description:
-              "Nothing was downloaded. Start dictation again and confirm the download to continue.",
+            description: DECLINE_DESCRIPTION,
           });
           return false;
         }
@@ -173,8 +176,7 @@ export default Plugin.define({
       if (!confirmed) {
         notify({
           title: "Dictation needs the speech model",
-          description:
-            "Nothing was downloaded. Start dictation again and confirm the download to continue.",
+          description: DECLINE_DESCRIPTION,
         });
         return false;
       }

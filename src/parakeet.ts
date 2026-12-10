@@ -24,6 +24,11 @@ const proc: NodeJS.Process | undefined = typeof process === "undefined" ? undefi
 // the 600 s recording cap on CPU (RTF ~0.04), so 120 s is generous headroom.
 const TIMEOUT_MS = 120_000;
 
+// Tar extraction gets its own timeout: the 120 s above bounds one decode pass,
+// while unpacking the ~487 MB model tarball is disk-bound and a slow disk can
+// legitimately take much longer. 600 s matches the recording cap.
+const EXTRACTION_TIMEOUT_MS = 600_000;
+
 // Install dirs under the local app data, deliberately NOT the legacy whisper
 // runtime dir (... \opencode-dictation\bin), so post-hand-check cleanup of
 // legacy files cannot touch the new install.
@@ -196,6 +201,7 @@ async function extract(archive: string, dir: string): Promise<void> {
       tar,
       ["--strip-components=1", "-xf", archive, "-C", dir],
       "Extraction timed out",
+      EXTRACTION_TIMEOUT_MS,
     );
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === "ENOENT")
@@ -368,7 +374,7 @@ export function parseSherpaOutput(stdout: string): string {
   throw new Error("Engine produced no JSON result");
 }
 
-function run(binary: string, args: string[], timeoutMessage: string) {
+function run(binary: string, args: string[], timeoutMessage: string, timeoutMs: number) {
   return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
     const child = spawn(binary, args, { stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
@@ -378,7 +384,7 @@ function run(binary: string, args: string[], timeoutMessage: string) {
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
       reject(new Error(timeoutMessage));
-    }, TIMEOUT_MS);
+    }, timeoutMs);
     child.on("error", (err) => {
       clearTimeout(timer);
       reject(err);
@@ -413,16 +419,19 @@ export async function transcribe(
       threads: input.threads,
       wav: file,
     });
-    const { code, stdout, stderr } = await run(input.binary, args, "Transcription timed out").catch(
-      (err: unknown) => {
-        // A spawn failure (missing binary) rejects before anything runs:
-        // quote it readably instead of leaking a bare ENOENT. Timeouts keep
-        // their own message.
-        if ((err as NodeJS.ErrnoException)?.code === "ENOENT")
-          throw new Error(`Engine binary not found: ${input.binary}`);
-        throw err;
-      },
-    );
+    const { code, stdout, stderr } = await run(
+      input.binary,
+      args,
+      "Transcription timed out",
+      TIMEOUT_MS,
+    ).catch((err: unknown) => {
+      // A spawn failure (missing binary) rejects before anything runs:
+      // quote it readably instead of leaking a bare ENOENT. Timeouts keep
+      // their own message.
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT")
+        throw new Error(`Engine binary not found: ${input.binary}`);
+      throw err;
+    });
     if (code !== 0) throw new Error(stderr.trim().split("\n").pop() || `Engine exited (${code})`);
     return parseSherpaOutput(stdout);
   } finally {
