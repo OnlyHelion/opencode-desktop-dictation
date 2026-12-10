@@ -13,7 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { assertWav } from "./wav.ts";
+import { assertWav, HEADER_BYTES } from "./wav.ts";
 
 // The window sandbox evaluates this bundle without the `process` global (node: modules are
 // available, process is not), so every process access goes through this guarded reference.
@@ -419,12 +419,57 @@ function run(binary: string, args: string[], timeoutMessage: string, timeoutMs: 
   });
 }
 
+// The engine colourises its error lines with ANSI SGR codes (ESC [ ... m), so
+// a toast quoting stderr verbatim would show those control codes as garbage
+// (ticket #5). This CSI pattern strips them; the observed crash line was
+// ESC[1;31m ... ESC[m around an onnxruntime error. Matching ESC - a control
+// character - is the entire point of an ANSI stripper, so the lint rule is
+// disabled here deliberately.
+// eslint-disable-next-line no-control-regex
+const ANSI_CSI = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+
+// Pure: remove ANSI escape sequences from engine output, leaving readable text.
+export function stripAnsi(text: string): string {
+  return text.replace(ANSI_CSI, "");
+}
+
+// A readable one-line quote of an engine failure for the toast: strip the ANSI
+// codes, then take the last non-empty line - the most recent message, which on
+// a crash is the engine's error (the config dump and progress lines come
+// first). With nothing readable left, fall back to the exit code, so a genuine
+// failure stays distinguishable from "heard nothing" (story 17).
+export function engineFailureQuote(stderr: string, code: number | null): string {
+  const lines = stripAnsi(stderr)
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  return lines[lines.length - 1] ?? `Engine exited (${code})`;
+}
+
+// The engine's frontend conv needs at least one feature frame. Measured against
+// sherpa-onnx v2.0.4 + the Parakeet v3 int8 bundle (ticket #5 probe): a WAV of
+// <=79 samples gives it an empty input ({0,128}) and onnxruntime aborts the
+// whole process, while >=80 samples decode cleanly (digital silence to empty
+// text). 80 samples is 5 ms - far below any real word - so a recording this
+// short is a near-zero-length tap, not speech.
+const MIN_DECODABLE_SAMPLES = 80;
+
+// Pure: does this (assertWav-valid) recording hold enough samples for the
+// engine to decode? Below the boundary the engine crashes, so the final pass
+// treats it as "heard nothing" instead of spawning it.
+export function hasDecodableSamples(wav: Uint8Array): boolean {
+  return (wav.length - HEADER_BYTES) / 2 >= MIN_DECODABLE_SAMPLES;
+}
+
 // One final pass: write the recording to a temp WAV, run the engine CLI on the
 // whole file, and return the transcript from its JSON result. No trim and no
-// no-speech gate: the engine decodes digital silence to empty text (verified),
-// which the window turns into the "no speech detected" toast. A zero-sample
-// WAV (mic glitch) goes through as-is; its decode behavior is a hand-check
-// watch item, not something to paper over here.
+// no-speech gate: the engine decodes digital silence (>= MIN_DECODABLE_SAMPLES)
+// to empty text (verified), which the window turns into the "no speech
+// detected" toast. A recording too short to decode - the near-zero-length tap
+// of a quick shortcut press, the zero-sample watch item from the spec's Further
+// Notes - is treated as no speech rather than crashing the engine (ticket #5:
+// a user-authorised narrowing, since it rejects only sub-5 ms recordings, not
+// silence).
 export async function transcribe(
   wav: Uint8Array,
   input: { binary: string; model: ModelBundle; threads: number },
@@ -433,6 +478,9 @@ export async function transcribe(
   const file = path.join(dir, "recording.wav");
   try {
     assertWav(wav);
+    // A recording too short to decode is "heard nothing", not a crash: return
+    // the empty transcript the window already shows as "No speech detected".
+    if (!hasDecodableSamples(wav)) return "";
     fs.writeFileSync(file, wav);
     // The bundle spreads into the engine args here, the one spread site.
     const args = buildEngineArgs({ ...input.model, threads: input.threads, wav: file });
@@ -449,7 +497,7 @@ export async function transcribe(
         throw new Error(`Engine binary not found: ${input.binary}`);
       throw err;
     });
-    if (code !== 0) throw new Error(stderr.trim().split("\n").pop() || `Engine exited (${code})`);
+    if (code !== 0) throw new Error(engineFailureQuote(stderr, code));
     return parseSherpaOutput(stdout);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

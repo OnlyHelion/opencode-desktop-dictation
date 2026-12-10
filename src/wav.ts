@@ -1,6 +1,6 @@
 export const SAMPLE_RATE = 16000;
 export const MAX_SECONDS = 600;
-const HEADER_BYTES = 44;
+export const HEADER_BYTES = 44;
 // Slack for decoder padding past the recording limit.
 const MAX_BYTES = HEADER_BYTES + (MAX_SECONDS + 10) * SAMPLE_RATE * 2;
 

@@ -10,10 +10,13 @@ import { encodeWav, SAMPLE_RATE } from "../src/wav.ts";
 import {
   buildEngineArgs,
   clampThreads,
+  engineFailureQuote,
   formatSize,
+  hasDecodableSamples,
   hasModelFiles,
   modelFilesIn,
   parseSherpaOutput,
+  stripAnsi,
   transcribe,
   writeVerified,
 } from "../src/parakeet.ts";
@@ -59,6 +62,46 @@ test("rejects output with no JSON result line", () => {
 test("rejects a result object without a usable text field", () => {
   assert.throws(() => parseSherpaOutput('{"nope": 1}'), /no text field/);
   assert.throws(() => parseSherpaOutput('{"text": 42}'), /not a string/);
+});
+
+test("strips the ANSI colour codes the engine writes around its errors", () => {
+  // The exact bytes sherpa-onnx v2.0.4 put on stderr when the frontend conv
+  // got an empty input (ticket #5 probe, 2026-12-11): an SGR red prefix and a
+  // reset suffix wrapped around the onnxruntime line. A toast quoting this must
+  // show readable text, never the control codes.
+  const raw =
+    "\u001b[1;31m2026-12-11 00:38:00.6010848 [E:onnxruntime:, sequential_executor.cc:671 onnxruntime::ExecuteKernel] " +
+    "Non-zero status code returned while running ConvInteger node. Status Message: Invalid input shape: {0,128}\u001b[m";
+  assert.equal(
+    stripAnsi(raw),
+    "2026-12-11 00:38:00.6010848 [E:onnxruntime:, sequential_executor.cc:671 onnxruntime::ExecuteKernel] " +
+      "Non-zero status code returned while running ConvInteger node. Status Message: Invalid input shape: {0,128}",
+  );
+  // Text without escapes passes through untouched.
+  assert.equal(stripAnsi("Started"), "Started");
+});
+
+test("quotes the meaningful engine failure line, readable", () => {
+  // Crash stderr shape from the probe: a huge config dump and progress noise,
+  // then the ANSI-red onnxruntime error as the last non-empty line. The quote
+  // must skip the noise, strip the codes, and point at the failure.
+  const stderr = [
+    "OfflineRecognizerConfig(feat_config=FeatureExtractorConfig(...))",
+    "Creating recognizer ...",
+    "recognizer created in 1.373 s",
+    "Started",
+    "\u001b[1;31m2026-12-11 00:38:00 [E:onnxruntime:, sequential_executor.cc:671] Invalid input shape: {0,128}\u001b[m",
+    "",
+  ].join("\n");
+  assert.equal(
+    engineFailureQuote(stderr, -1073740791),
+    "2026-12-11 00:38:00 [E:onnxruntime:, sequential_executor.cc:671] Invalid input shape: {0,128}",
+  );
+});
+
+test("falls back to the exit code when stderr holds nothing readable", () => {
+  assert.equal(engineFailureQuote("", 1), "Engine exited (1)");
+  assert.equal(engineFailureQuote("\n\n   \n", 2), "Engine exited (2)");
 });
 
 test("builds the verified sherpa-onnx-offline flag set", () => {
@@ -179,6 +222,36 @@ test("transcribe reports a missing engine binary readably", async () => {
       }),
       /Engine binary not found/,
     );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("hasDecodableSamples guards the engine's measured crash boundary", () => {
+  // Measured against sherpa-onnx v2.0.4 + Parakeet v3 int8 (ticket #5 probe):
+  // a WAV of <=79 samples gives the frontend conv an empty input ({0,128}) and
+  // the process aborts; >=80 samples decode (silence to empty text). The guard
+  // keeps the engine from ever seeing a recording too short to decode.
+  assert.equal(hasDecodableSamples(encodeWav(new Float32Array(0))), false); // zero samples: the quick tap
+  assert.equal(hasDecodableSamples(encodeWav(new Float32Array(79))), false); // one below the boundary
+  assert.equal(hasDecodableSamples(encodeWav(new Float32Array(80))), true); // the minimum that decodes
+  assert.equal(hasDecodableSamples(encodeWav(new Float32Array(SAMPLE_RATE))), true); // 1 s of silence
+});
+
+test("transcribe treats a too-short recording as no speech, without the engine", async () => {
+  // A near-zero-length tap (a quick shortcut press) must not spawn the engine
+  // or crash it: the final pass returns an empty transcript, which the window
+  // shows as "No speech detected". The bogus binary proves the guard
+  // short-circuits before any spawn - it is never reached.
+  const wav = encodeWav(new Float32Array(0)); // zero samples, the quick-press case
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dictation-test-"));
+  try {
+    const text = await transcribe(wav, {
+      binary: "definitely-not-an-engine-binary",
+      model: modelFilesIn(dir),
+      threads: 1,
+    });
+    assert.equal(text, "");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
