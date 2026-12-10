@@ -438,10 +438,10 @@ export default Plugin.define({
       // missing-install case is a backstop with a readable message.
       transcribe: async ({ wav }) => {
         const binary = findEngine();
-        const modelDir = findModelBundle();
-        if (binary === undefined || modelDir === undefined)
+        const model = findModelBundle();
+        if (binary === undefined || model === undefined)
           throw new Error("Dictation engine or speech model missing");
-        return transcribe(wav, { binary, modelDir, threads: parakeetThreads() });
+        return transcribe(wav, { binary, model, threads: parakeetThreads() });
       },
     });
   },

@@ -83,6 +83,27 @@ export const MODEL_FILE_NAMES = {
   joiner: "joiner.int8.onnx",
 } as const;
 
+// The four files travel together as one bundle: full paths under a model
+// directory, handed out by findModelBundle() and consumed whole downstream.
+export interface ModelBundle {
+  tokens: string;
+  encoder: string;
+  decoder: string;
+  joiner: string;
+}
+
+// The four bundle files under `dir`, as full paths. Pure path joining, so the
+// composition is testable without a model install; exported for unit tests
+// like clampThreads.
+export function modelFilesIn(dir: string): ModelBundle {
+  return {
+    tokens: path.join(dir, MODEL_FILE_NAMES.tokens),
+    encoder: path.join(dir, MODEL_FILE_NAMES.encoder),
+    decoder: path.join(dir, MODEL_FILE_NAMES.decoder),
+    joiner: path.join(dir, MODEL_FILE_NAMES.joiner),
+  };
+}
+
 const MODEL_FILES = Object.values(MODEL_FILE_NAMES);
 
 // True when `dir` holds every file of the model bundle as a regular file.
@@ -99,8 +120,8 @@ export function hasModelFiles(dir: string): boolean {
 }
 
 // The installed model bundle, or undefined when it is missing or incomplete.
-export function findModelBundle(): string | undefined {
-  return hasModelFiles(MODELS_DIR) ? MODELS_DIR : undefined;
+export function findModelBundle(): ModelBundle | undefined {
+  return hasModelFiles(MODELS_DIR) ? modelFilesIn(MODELS_DIR) : undefined;
 }
 
 // Pinned releases: the runtime tag and the project model-release tag. Both
@@ -327,11 +348,7 @@ export function parakeetThreads(): number {
 // The model type must be nemo_transducer: the help text lists only "transducer",
 // but the generic type crashes on this bundle (missing vocab_size metadata)
 // while nemo_transducer single-loads it (~1.3 s vs ~2.5 s).
-export interface EngineArgs {
-  tokens: string;
-  encoder: string;
-  decoder: string;
-  joiner: string;
+export interface EngineArgs extends ModelBundle {
   threads: number;
   wav: string;
 }
@@ -404,21 +421,15 @@ function run(binary: string, args: string[], timeoutMessage: string, timeoutMs: 
 // watch item, not something to paper over here.
 export async function transcribe(
   wav: Uint8Array,
-  input: { binary: string; modelDir: string; threads: number },
+  input: { binary: string; model: ModelBundle; threads: number },
 ): Promise<string> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-dictation-"));
   const file = path.join(dir, "recording.wav");
   try {
     assertWav(wav);
     fs.writeFileSync(file, wav);
-    const args = buildEngineArgs({
-      tokens: path.join(input.modelDir, MODEL_FILE_NAMES.tokens),
-      encoder: path.join(input.modelDir, MODEL_FILE_NAMES.encoder),
-      decoder: path.join(input.modelDir, MODEL_FILE_NAMES.decoder),
-      joiner: path.join(input.modelDir, MODEL_FILE_NAMES.joiner),
-      threads: input.threads,
-      wav: file,
-    });
+    // The bundle spreads into the engine args here, the one spread site.
+    const args = buildEngineArgs({ ...input.model, threads: input.threads, wav: file });
     const { code, stdout, stderr } = await run(
       input.binary,
       args,
