@@ -233,39 +233,45 @@ async function extract(archive: string, dir: string): Promise<void> {
     throw new Error(`Extraction failed: ${extracted.stderr.trim().split("\n").pop()}`);
 }
 
+// One download+verify+extract for both tarballs: create the target dir, stage
+// the download under a temp dir, verify size+sha256 against the release API's
+// report, extract into the target, then run the caller's post-extraction
+// check. The staging dir is removed on every exit path.
+async function downloadAndExtract<T>(
+  asset: ReleaseAsset,
+  what: string,
+  dir: string,
+  afterExtract: () => T,
+): Promise<T> {
+  fs.mkdirSync(dir, { recursive: true });
+  const staging = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-dictation-"));
+  const archive = path.join(staging, asset.name);
+  try {
+    await downloadVerified(asset, archive, what);
+    await extract(archive, dir);
+    return afterExtract();
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
+}
+
 // Downloads and extracts the runtime into RUNTIME_DIR; returns the engine
 // binary the extraction produced.
 export async function downloadRuntime(): Promise<string> {
-  const asset = await runtimeAsset();
-  fs.mkdirSync(RUNTIME_DIR, { recursive: true });
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-dictation-"));
-  const archive = path.join(dir, asset.name);
-  try {
-    await downloadVerified(asset, archive, "Runtime");
-    await extract(archive, RUNTIME_DIR);
+  return downloadAndExtract(await runtimeAsset(), "Runtime", RUNTIME_DIR, () => {
     const binary = findEngine();
     if (!binary) throw new Error(`${ENGINE_BINARY} not found after extraction`);
     return binary;
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+  });
 }
 
 // Downloads and extracts the model bundle into MODELS_DIR. The bundle is
 // fixed: there is nothing to name and no model picker.
 export async function downloadModel(): Promise<void> {
-  const asset = await modelAsset();
-  fs.mkdirSync(MODELS_DIR, { recursive: true });
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-dictation-"));
-  const archive = path.join(dir, asset.name);
-  try {
-    await downloadVerified(asset, archive, "Speech model");
-    await extract(archive, MODELS_DIR);
+  await downloadAndExtract(await modelAsset(), "Speech model", MODELS_DIR, () => {
     if (!hasModelFiles(MODELS_DIR))
       throw new Error("Speech model files not found after extraction");
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+  });
 }
 
 // Writes `source` to `file`, and rejects unless its size and sha256 match the
