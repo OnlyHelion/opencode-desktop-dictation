@@ -262,6 +262,94 @@ test("extendDraft blocks rephrases and duplicating shifts", () => {
   assert.deepEqual(extendDraft("I spoke", "I spent"), { kind: "revision" });
 });
 
+// Word-level LCS recovery (issue #24): a head revision that CHANGES THE WORD
+// COUNT ("gonna" -> "going to" is one word becoming two; number reformatting
+// like "5." -> "5.0,") shifts every following word, so the positional
+// single-word recovery reads them all as revised and the revision is stable
+// across decodes - the draft froze for the rest of the session (retest 4:
+// "text just stopped appearing ... everything after out just didnt show").
+// The LCS alignment still holds the rendered words in order (significant
+// characters, case-folded) above a coverage threshold; the suffix is the
+// fresh decode's raw tail after the last matched rendered word. Rendered
+// words are still never rewritten: a mid-head revision's extra words wait
+// for the final pass, and a word near the seam may duplicate (the #22 caveat).
+
+test("extendDraft appends the tail past a segmentation revision that changes the word count (#24)", () => {
+  // "gonna" -> "going to": one rendered word becomes two in the decode. The
+  // positional recovery declines (every later word shifts), the LCS coverage
+  // (10/11 = 91%) clears the threshold, and the genuinely new tail appends.
+  assert.deepEqual(
+    extendDraft(
+      "I want to say that I'm gonna edit out this sentence",
+      "I want to say that I'm going to edit out this sentence later",
+    ),
+    { kind: "extend", suffix: " later" },
+  );
+  // A number reformat next to a head revision ("5." -> "5.0,"): two
+  // positional revisions decline the #18 recovery; the rendered head ends
+  // mid-number, so the #18 boundary rule applies at the LCS seam - the
+  // rendered keeps its own period, one space separates the new words.
+  assert.deepEqual(
+    extendDraft("Okay I reviewed the number 5.", "okay I review the number 5.0, which"),
+    { kind: "extend", suffix: " 0, which" },
+  );
+});
+
+test("extendDraft continues a mid-word partial at the LCS boundary without duplication (#24)", () => {
+  // The rendered head ends mid-word ("th") and the fresh decode says
+  // "the cat": the suffix CONTINUES the word ("e cat"), never duplicates it
+  // ("th the cat"). The continuation is self-validating - a strict prefix
+  // extension is a completion, not a rephrase - so it is accepted even
+  // below the coverage threshold (6/9 = 67% here); rejecting would freeze
+  // the draft over a partial word.
+  assert.deepEqual(
+    extendDraft(
+      "I reviewed the pool request and went out th",
+      "I review the pull request and went out the cat",
+    ),
+    { kind: "extend", suffix: "e cat" },
+  );
+});
+
+test("extendDraft recovers two or more revisions above the coverage threshold (#24)", () => {
+  // Two revised words (reviewed->review, the->a) defeat the positional
+  // recovery; the LCS coverage (9/11 = 82%) clears the threshold and the
+  // genuinely new tail appends.
+  assert.deepEqual(
+    extendDraft(
+      "Okay this is the live dictation test I reviewed the plan",
+      "Okay this is the live dictation test I review a plan today",
+    ),
+    { kind: "extend", suffix: " today" },
+  );
+});
+
+test("extendDraft rejects true rephrases below the coverage threshold (#24)", () => {
+  // Two positional revisions decline the #18 recovery, but the LCS coverage
+  // (2/9 = 22%) is far below the threshold: a true rephrase stays a
+  // revision - the final pass repairs it.
+  assert.deepEqual(
+    extendDraft(
+      "the quick brown fox jumps over the lazy dog",
+      "the slow red cat sleeps under the tired pup",
+    ),
+    { kind: "revision" },
+  );
+});
+
+test("extendDraft keeps the sig norms unchanged on the LCS path (#24)", () => {
+  // The LCS alignment matches on significant characters, case-folded: case
+  // and punctuation differences in the head never block or corrupt the
+  // append (the #18 norms hold on the new path).
+  assert.deepEqual(
+    extendDraft(
+      "Okay I reviewed the big plans yesterday morning after lunch",
+      "okay I review the big plans this morning after lunch and more",
+    ),
+    { kind: "extend", suffix: " and more" },
+  );
+});
+
 // The per-tick composer write decision (issue #17, reshaped for issue #20):
 // the growth decision is pure - "append" carries the growth suffix to insert
 // at the host's cursor, "none" skips the tick (a revision or an empty
