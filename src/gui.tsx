@@ -302,8 +302,28 @@ export default Plugin.define({
     };
 
     const discard = () => {
+      // Cancel (or window teardown): capture the live session before endLive
+      // clears it, then stop everything now.
+      const session = live;
       recording?.cancel();
       endLive();
+      // Cancel restores the composer to the baseline EXACTLY (spec #7, story
+      // 22): an abandoned dictation leaves no trace - no draft, no stray
+      // text. The restore runs AFTER endLive set done, so an in-flight decode
+      // can never write after it (runUtterance checks done before writing).
+      // A cancelled session toasts nothing (warmServer/runUtterance check
+      // done before toasting too). Mid-dictation edits are the accepted
+      // overwrite limitation (spec #7) extended to cancel: while the session
+      // ran, the composer belonged to it. Best effort: at window teardown the
+      // composer handle may be gone, and a failed restore must never break
+      // the discard path.
+      if (session !== undefined && session.composer.text() !== session.baseline) {
+        try {
+          session.composer.setText(session.baseline);
+        } catch {
+          // Best effort: stale composer at teardown.
+        }
+      }
       endRecording();
     };
 
