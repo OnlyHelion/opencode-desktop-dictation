@@ -2,6 +2,7 @@ import { Schema } from "effect";
 import { createSignal, onCleanup } from "solid-js";
 import {
   Command,
+  type Composer,
   ComposerPill,
   type ComposerPillView,
   Ipc,
@@ -11,6 +12,18 @@ import {
   type ToastHandle,
   type ToastOptions,
 } from "@opencode/plugin/gui";
+import {
+  appendBlock,
+  assembleDraft,
+  collectSamples,
+  createLiveSession,
+  type LiveSessionState,
+  LIVE_TICK_MS,
+  markDecoded,
+  tickDecision,
+  toUtteranceBytes,
+} from "./live-session.ts";
+import { startLiveServer, stopLiveServer, transcribeUtterance } from "./live-server.ts";
 import { type Recording, SOUND_LEVEL, record } from "./recorder.ts";
 import {
   downloadModel,
@@ -24,7 +37,7 @@ import {
 } from "./parakeet.ts";
 import { SettingsView } from "./settings-page.tsx";
 import { DEFAULT_SETTINGS, Settings, resolveInputDeviceId } from "./settings.ts";
-import { MAX_SECONDS } from "./wav.ts";
+import { MAX_SECONDS, SAMPLE_RATE } from "./wav.ts";
 
 // How long the pill shows sound after the last sound.
 const HEARD_MS = 1000;
@@ -50,9 +63,33 @@ type Status =
   | { kind: "transcribing" }
   | { kind: "downloading"; what: string };
 
+// One live-draft session: the growing-buffer state (see live-session.ts) plus
+// the composer handle, the baseline text captured at start, the current draft,
+// and the lifecycle flags. `busy` lives in the state; the tick skips while it
+// is set.
+interface LiveSession {
+  state: LiveSessionState;
+  // The composer captured when dictation started: every live write goes to
+  // this one (baseline + draft), so existing text is never lost.
+  composer: Composer;
+  baseline: string;
+  draft: string;
+  // Set by endLive() so an in-flight decode never writes after finish()/cancel().
+  done: boolean;
+  toasted: boolean;
+}
+
 // One recording in, one transcript out: the final pass carries only the wav.
 const TranscribeInput = Schema.Struct({
   wav: Schema.Uint8Array,
+});
+
+// One whole-buffer live utterance: the 16 kHz recording so far as f32 LE bytes
+// plus the rate. The main half encodes the websocket frame; the window never
+// sees the protocol.
+const UtteranceInput = Schema.Struct({
+  samples: Schema.Uint8Array,
+  sampleRate: Schema.Number,
 });
 
 // Presence of the engine runtime and of the fixed speech model bundle, plus
@@ -73,6 +110,13 @@ const DictationIpc = Ipc.define({
     downloadRuntime: {},
     downloadModel: {},
     transcribe: { input: TranscribeInput, output: Schema.String },
+    // Live draft: start/stop the resident server, and one whole-buffer
+    // utterance per tick. startLiveServer/stopLiveServer never throw (a live
+    // hiccup must not break dictation); transcribeUtterance throws readable
+    // errors the window toasts at most once per session.
+    startLiveServer: { output: Schema.Boolean },
+    stopLiveServer: {},
+    transcribeUtterance: { input: UtteranceInput, output: Schema.String },
   },
 });
 
@@ -93,6 +137,9 @@ export default Plugin.define({
     let busy = false;
     let toast: ToastHandle | undefined;
     let meter: ReturnType<typeof setInterval> | undefined;
+    // The live-draft session, while one is running (live dictation on).
+    let live: LiveSession | undefined;
+    let liveTimer: ReturnType<typeof setInterval> | undefined;
     const [status, setStatus] = createSignal<Status>();
 
     const notify = (options: ToastOptions) => {
@@ -116,6 +163,66 @@ export default Plugin.define({
       meter = setInterval(tick, METER_MS);
     };
 
+    // Stop the live draft: the tick timer stops and any in-flight decode is
+    // forbidden to write to the composer afterwards (session.done). The
+    // resident server stops with the session (ticket #8 minimal lifecycle:
+    // nothing orphaned on the normal path). Fire-and-forget - the final pass
+    // runs on the CLI path regardless, and with no slot the main side no-ops.
+    const endLive = () => {
+      if (liveTimer !== undefined) {
+        clearInterval(liveTimer);
+        liveTimer = undefined;
+      }
+      const session = live;
+      live = undefined;
+      if (session) session.done = true;
+      void engine.stopLiveServer().catch(() => {});
+    };
+
+    // One live-draft tick: re-decode the whole buffer when there is new speech
+    // and the previous decode is not still running. The growing-buffer design
+    // means every send covers the whole recording so far, so skipping a tick
+    // (busy or silent) loses nothing - the next send re-decodes everything.
+    const liveTick = (session: LiveSession) => {
+      const decision = tickDecision(session.state);
+      if (decision !== "send") return; // busy or silent: skip, nothing consumed
+      session.state.busy = true;
+      const samples = collectSamples(session.state);
+      // The send covers everything appended so far: advance the watermark so
+      // the next tick's new-speech gate only looks at audio that arrives after.
+      markDecoded(session.state);
+      void runUtterance(session, samples);
+    };
+
+    // Send one whole-buffer utterance and replace the draft with the result.
+    // Errors: toast at most once per session, then keep the last good draft -
+    // the final pass still delivers the full transcript.
+    const runUtterance = async (session: LiveSession, samples: Float32Array) => {
+      try {
+        const text = await engine.transcribeUtterance({
+          samples: toUtteranceBytes(samples),
+          sampleRate: SAMPLE_RATE,
+        });
+        // finish()/discard() may have landed while the decode was in flight.
+        if (session.done) return;
+        // An empty result keeps the last good draft (one bad update must not
+        // ruin the dictation); the final pass repairs everything anyway.
+        if (text === "") return;
+        session.draft = text;
+        // v1 limitation (accepted, spec #7): setText overwrites any edits the
+        // user makes in the composer mid-dictation. The host API has no
+        // cursor/range read, so range-aware writes are impossible.
+        session.composer.setText(assembleDraft(session.baseline, session.draft));
+      } catch (err) {
+        if (!session.done && !session.toasted) {
+          session.toasted = true;
+          notify({ title: err instanceof Error ? err.message : String(err), variant: "error" });
+        }
+      } finally {
+        session.state.busy = false;
+      }
+    };
+
     const endRecording = () => {
       if (recording && !ctx.stores.intro.value.seen) ctx.stores.intro.set({ seen: true });
       clearInterval(meter);
@@ -126,6 +233,7 @@ export default Plugin.define({
 
     const discard = () => {
       recording?.cancel();
+      endLive();
       endRecording();
     };
 
@@ -199,9 +307,25 @@ export default Plugin.define({
       // Pin the recording to the chosen mic, if any; a stale deviceId falls
       // back to the default mic with a toast instead of failing.
       const deviceId = resolveInputDeviceId(settings().inputDeviceId);
+      // With live dictation on, create the live session before record() so the
+      // tap's first block has somewhere to land (the tap starts with the
+      // recording). The baseline is the composer text captured at start.
+      const liveSession: LiveSession | undefined = settings().liveDictation
+        ? {
+            state: createLiveSession(),
+            composer,
+            baseline: composer.text(),
+            draft: "",
+            done: false,
+            toasted: false,
+          }
+        : undefined;
       recording = await record({
         deviceId: deviceId || undefined,
         onFallback: (message) => notify({ title: message }),
+        onSamples: liveSession
+          ? (samples, micRate) => appendBlock(liveSession.state, samples, micRate)
+          : undefined,
       });
       if (hold && !held) {
         discard();
@@ -210,9 +334,22 @@ export default Plugin.define({
       }
       toast?.dismiss();
       startMeter(recording);
+      if (liveSession) {
+        live = liveSession;
+        liveTimer = setInterval(() => liveTick(liveSession), LIVE_TICK_MS);
+        // Warm the resident server so its model load overlaps the first seconds
+        // of speech. Fire-and-forget: transcribeUtterance waits for the start,
+        // and a failed start just means no live draft this session (the final
+        // pass still delivers).
+        void engine.startLiveServer().catch(() => {});
+      }
     };
 
     const finish = async (current: Recording) => {
+      // End the live draft first: the tick timer stops and any in-flight decode
+      // is forbidden to write to the composer afterwards. The final pass below
+      // is unchanged (ticket #8): the CLI still delivers the transcript.
+      endLive();
       endRecording();
       setStatus({ kind: "transcribing" });
       let text: string;
@@ -443,6 +580,14 @@ export default Plugin.define({
           throw new Error("Dictation engine or speech model missing");
         return transcribe(wav, { binary, model, threads: parakeetThreads() });
       },
+
+      // The live draft. start/stop never throw (a live hiccup must not break
+      // dictation); an utterance failure throws a readable error the window
+      // toasts once and the final pass still delivers.
+      startLiveServer: () => startLiveServer(),
+      stopLiveServer: () => stopLiveServer(),
+      transcribeUtterance: ({ samples, sampleRate }) =>
+        transcribeUtterance({ samples, sampleRate }),
     });
   },
 });
