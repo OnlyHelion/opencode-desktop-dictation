@@ -83,11 +83,13 @@ switching sessions stops writing (see **stop-on-empty**).
 _Avoid_: yield, takeover, hand-off
 
 **Stop-on-empty**:
-Clearing the composer mid-**dictation session** stops dictation writing for
-the rest of the session: an empty box is deliberate silence, and refilling it
-from the cursor would fight the user. A one-time notice fires; recording, the
-buffer and the **final pass** continue, but the **final pass** delivers nothing
-(the user's clear wins). Words resume in the next **dictation session**.
-Switching sessions likewise stops writing - dictation must never write into a
-different session's composer - with a one-time notice.
+Clearing the composer mid-**dictation session** ENDS THE WHOLE SESSION: an
+empty box is deliberate silence, and refilling it from the cursor would fight
+the user. A one-time notice fires, then the **dictation session** tears down -
+recording is cancelled, the meter stops and there is no **final pass** (it
+would deliver nothing). The cleared box stays as the user left it. Words resume
+in the next **dictation session**. Switching sessions and a detected race stop
+writing instead - dictation must never write into a different session's
+composer - with a one-time notice; recording and the **final pass** still run
+for those.
 _Avoid_: pause, abort, halt

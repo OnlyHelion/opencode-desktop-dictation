@@ -107,11 +107,13 @@ interface LiveSession {
   // buffer and the final-pass plumbing continue. Survives to finish()/discard().
   userEdited: boolean;
   // Set once dictation stops writing to the composer for the rest of the
-  // session (issue #25): "empty" (the user cleared the box - deliberate
-  // silence), "switch" (they switched sessions - the route-following composer
-  // handle would write into the NEW session), or "race" (the user acted
-  // mid-write; a defensive net). undefined: still writing. Recording, buffer
-  // and the final pass continue. Survives to finish()/discard().
+  // session (issue #25): "switch" (they switched sessions - the
+  // route-following composer handle would write into the NEW session) or
+  // "race" (the user acted mid-write; a defensive net) - recording, buffer
+  // and the final pass continue for those. "empty" (the user cleared the
+  // box - deliberate silence) ENDS THE WHOLE SESSION instead (issue #26):
+  // recording cancelled, no final pass. undefined: still writing. Survives
+  // to finish()/discard().
   stopped?: "empty" | "switch" | "race";
   // Set by endLive() so an in-flight decode never writes after finish()/cancel().
   done: boolean;
@@ -307,10 +309,12 @@ export default Plugin.define({
     // user clicked a gap (before dictation, between sessions or between
     // ticks). Keep filling (issue #25): a TEXT change (typing/deleting) no
     // longer stops dictation - the user's edit is never undone and the words
-    // keep appearing at their cursor. Two things DO stop writing for the rest
-    // of the session (recording and the final pass still run): clearing the
-    // box (deliberate silence) and switching sessions (the route-following
-    // composer handle would write into the NEW session). Errors: toast at
+    // keep appearing at their cursor. Two things stop writing (issue #25):
+    // switching sessions (the route-following composer handle would write
+    // into the NEW session) and a detected race - recording and the final
+    // pass still run for those. Clearing the box ENDS THE WHOLE SESSION
+    // (issue #26): the clear is a deliberate stop signal, so the recording is
+    // cancelled and there is no final pass. Errors: toast at
     // most once per session, freeze the draft at its last good text, stop
     // ticking (the poisoned server is never retried within the session) -
     // the final pass still delivers the full transcript.
@@ -351,8 +355,15 @@ export default Plugin.define({
         const current = session.composer.text();
         const observation = textObservation(session.rendered, session.state.lastText, current);
         if (observation.kind === "stop-empty") {
+          // Issue #26: clearing the box ends the ENTIRE session - the clear
+          // is a deliberate stop signal, so recording is cancelled, the
+          // meter goes off and there is no final pass (the stop guard would
+          // have delivered nothing anyway). discard()'s restore is guarded
+          // by `stopped`, set here first, so the cleared box stays as the
+          // user left it. The notice fires before the teardown.
           session.stopped = "empty";
           notify({ title: STOP_EMPTY_NOTICE });
+          discard();
           return;
         }
         if (observation.kind === "edited") session.userEdited = true;
