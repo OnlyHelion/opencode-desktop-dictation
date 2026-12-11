@@ -33,34 +33,54 @@ list of `~/.config/opencode/opencode.jsonc`.
 Press `Ctrl+D` to start recording, and again to stop. A plain `Enter` also stops, and
 so does clicking the status pill; in push-to-talk, letting go of the shortcut stops. During the final pass,
 `Enter` is held back so the finished transcript is what sends. The transcript is inserted at the cursor.
+With **Live dictation** on, words appear as you speak instead (see [Live dictation](#live-dictation)).
 Change the key in **Settings → Shortcuts**.
 
 While recording, a status pill above the composer shows the elapsed time (`Listening m:ss`) and turns to
 `Transcribing…` while the final pass runs; runtime and model downloads show `Downloading…`. The first
-recording also shows a one-time **Dictation settings** pill. Recordings stop at 10 minutes.
+recording also shows a one-time **Dictation settings** pill. Recordings stop at 5 minutes.
 
 ## Settings
 
 Open **Settings → Dictation**.
 
-| Setting            | Default        | What it does                                                                                                |
-| ------------------ | -------------- | ----------------------------------------------------------------------------------------------------------- |
-| Shortcut           | `Ctrl+D`       | Change it in **Settings → Shortcuts**, under Dictation: record / transcribe.                                |
-| Push-to-talk       | Off            | Hold the shortcut while you talk, and let go to stop. Off: press once to start, once to stop.               |
-| Send automatically | Off            | Send the transcript as soon as it is ready.                                                                 |
-| Live dictation     | Off            | Not active in this version; the toggle is kept for a future remake (see [Live dictation](#live-dictation)). |
-| Input device       | System default | Which microphone to record from. System default follows your OS setting.                                    |
+| Setting            | Default        | What it does                                                                                                        |
+| ------------------ | -------------- | ------------------------------------------------------------------------------------------------------------------- |
+| Shortcut           | `Ctrl+D`       | Change it in **Settings → Shortcuts**, under Dictation: record / transcribe.                                        |
+| Push-to-talk       | Off            | Hold the shortcut while you talk, and let go to stop. Off: press once to start, once to stop.                       |
+| Send automatically | Off            | Send the transcript as soon as it is ready.                                                                         |
+| Live dictation     | Off            | Show words as you speak: they land at your cursor and refine when you stop (see [Live dictation](#live-dictation)). |
+| Input device       | System default | Which microphone to record from. System default follows your OS setting.                                            |
 
 ## How it works
 
-- The whole recording is transcribed in one final pass after you stop: a spawned `sherpa-onnx-offline.exe`
-  process runs the Parakeet model over the WAV. There is no model picker and no language setting - the
-  model covers 25 European languages and detects the language from the audio.
+- A spawned `sherpa-onnx-offline.exe` process runs the Parakeet model over the WAV. There is no model
+  picker and no language setting - the model covers 25 European languages and detects the language
+  from the audio.
+- Recordings stop at 5 minutes. The engine decodes audio reliably up to roughly 400 s (395 s decodes;
+  405 s crashes), so the cap keeps every recording inside what the model handles. A full 5-minute
+  recording decodes in roughly 18 s worst case on CPU; the final pass has a 120 s timeout. Engine
+  failures (crash, timeout, missing install) surface as toast messages quoting the failure.
 - Digital silence decodes to empty text, which shows as a **No speech detected** toast instead of garbage.
-- The final pass has a 120 s timeout; the 10-minute recording cap decodes in roughly 25-30 s worst case on
-  CPU. Engine failures (crash, timeout, missing install) surface as toast messages quoting the failure.
+- Very quiet trailing words (near the engine's sensitivity floor) can be dropped; quiet-input gain is
+  planned as a follow-up.
+- Engine memory scales with recording length (a bounded high-water mark; worst case around 7-8 GB peak
+  on near-cap decodes) and is released within about two minutes of idle, stop or cancel.
 
 ## Live dictation
 
-Live dictation - incremental drafts while you speak - was removed in this version: the transcript now
-arrives after you stop speaking. The settings toggle stays as an inert placeholder for a future remake.
+With the **Live dictation** toggle on, words appear while you speak: a live draft grows in the
+composer every couple of seconds, and the final pass after you stop refines it.
+
+- **Words land at your cursor.** The default flow appends at the end of the prompt; click a gap in
+  existing text first (between sessions, or before starting) and the words go there instead.
+- **The draft only grows.** Words already placed are never rewritten mid-session - the engine's
+  later corrections wait for the final pass. When you stop, the final pass replaces the draft in
+  place, or repairs the placed words in place when they form one block; if your edits broke or
+  scattered that block, the words stay where they were placed and a notice says so.
+- **Your edits win.** Type or delete mid-dictation and the words keep flowing at your cursor;
+  nothing you wrote is ever undone. Clearing the box ends the whole session on the spot (an empty
+  box is deliberate silence); switching chat sessions stops the writing, and a notice says which
+  happened.
+- **Cancel** (Escape, the Cancel pill, or the palette command) restores the pre-dictation text
+  exactly - as long as you have not edited; once you have, your text stays.
