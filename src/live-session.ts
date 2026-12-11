@@ -109,6 +109,54 @@ export function assembleDraft(baseline: string, draft: string): string {
   return baseline + draft;
 }
 
+// "Edits win" (issue #17): true when the composer no longer holds exactly what
+// dictation wrote (baseline + rendered draft), i.e. the user edited it
+// mid-session - typed, selected, cleared, or a misplaced suffix landed after a
+// yield. The tick pre-check, finish() and discard() all gate on this to keep the
+// user's text instead of writing over it.
+export function userEdited(baseline: string, rendered: string, currentText: string): boolean {
+  return currentText !== assembleDraft(baseline, rendered);
+}
+
+// Growth-only draft rendering (issue #17). The rendered draft is never rewritten
+// mid-session: a fresh whole-buffer decode EXTENDS it only when the decode starts
+// with exactly what is already rendered, so new words land at the end and the
+// text the user may have read (or positioned their cursor against) is stable.
+// A decode that revises earlier words is a REVISION: this tick renders nothing
+// and the existing "final pass repairs" contract delivers the corrected text.
+// An empty rendered draft (the first decode) always extends with the whole text.
+export type DraftGrowth = { kind: "extend"; suffix: string } | { kind: "revision" };
+
+export function extendDraft(rendered: string, fresh: string): DraftGrowth {
+  if (fresh.startsWith(rendered)) return { kind: "extend", suffix: fresh.slice(rendered.length) };
+  return { kind: "revision" };
+}
+
+// What one tick should write to the composer, given the growth-only draft, the
+// fresh decode, the composer text the tick observes, and the baseline.
+//
+// "yield" wins over everything: if the composer no longer holds baseline +
+// rendered, the user took over mid-dictation (typed, selected, cleared, or a
+// bare cursor move redirected a previous insert), so dictation stops writing
+// for the rest of the session - edits win. "none" skips the tick (a revision,
+// or the decode adds nothing new). "append" carries the pure-growth suffix to
+// render at the cursor. The post-write check (did the insert actually land
+// where we expected?) needs the host's reply, so it stays in the glue, not here.
+export type DraftWrite = { kind: "yield" } | { kind: "none" } | { kind: "append"; suffix: string };
+
+export function planDraftWrite(
+  rendered: string,
+  fresh: string,
+  currentText: string,
+  baseline: string,
+): DraftWrite {
+  // Edits win: the composer diverged from what dictation last wrote.
+  if (userEdited(baseline, rendered, currentText)) return { kind: "yield" };
+  const growth = extendDraft(rendered, fresh);
+  if (growth.kind === "revision" || growth.suffix === "") return { kind: "none" };
+  return { kind: "append", suffix: growth.suffix };
+}
+
 // Downsample one tap block from the mic rate (44.1 or 48 kHz on most
 // machines) to 16 kHz. Linear interpolation is inaudibly different from a
 // proper resampler for speech, and keeps this dependency-free (the same

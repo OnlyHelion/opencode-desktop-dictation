@@ -7,10 +7,13 @@ import {
   collectSamples,
   createLiveSession,
   downsample,
+  extendDraft,
   hasNewSpeech,
   markDecoded,
+  planDraftWrite,
   tickDecision,
   toUtteranceBytes,
+  userEdited,
 } from "../src/live-session.ts";
 
 // Unit tests for the window-half live-session module's pure exports. The tap
@@ -113,6 +116,91 @@ test("assembleDraft renders baseline + draft so existing text is never lost", ()
   assert.equal(assembleDraft("existing text", ""), "existing text");
   // Concatenation is direct: the baseline is preserved exactly as captured.
   assert.equal(assembleDraft("ab", "cd"), "abcd");
+});
+
+// Growth-only rendering (issue #17): the live draft is never rewritten
+// mid-session. A fresh whole-buffer decode extends the rendered draft only when
+// it starts with what is already rendered; a decode that revises earlier words
+// is a revision the tick skips (the final pass repairs it).
+test("extendDraft grows the rendered draft when the fresh decode extends it", () => {
+  // Pure growth at the end: only the new suffix is rendered.
+  assert.deepEqual(extendDraft("hello", "hello world"), { kind: "extend", suffix: " world" });
+  // The first decode (nothing rendered yet) extends with the whole text.
+  assert.deepEqual(extendDraft("", "hello"), { kind: "extend", suffix: "hello" });
+  // An unchanged decode adds nothing (empty suffix the tick skips).
+  assert.deepEqual(extendDraft("hello", "hello"), { kind: "extend", suffix: "" });
+  // A whole new word run after a space grows by the full suffix.
+  assert.deepEqual(extendDraft("I want to", "I want to eat pizza"), {
+    kind: "extend",
+    suffix: " eat pizza",
+  });
+});
+
+test("extendDraft flags a revision when the fresh decode rewrites earlier words", () => {
+  // The engine rephrased an earlier word: not pure growth, so a revision.
+  assert.deepEqual(extendDraft("hello world", "hello there"), { kind: "revision" });
+  // A dropped trailing word shrinks the text: also a revision (never shrink).
+  assert.deepEqual(extendDraft("hello world", "hello"), { kind: "revision" });
+  // A changed first word is a revision even when the tail matches.
+  assert.deepEqual(extendDraft("cat sat", "the cat sat"), { kind: "revision" });
+});
+
+// The per-tick composer write decision (issue #17). The composer text the tick
+// observes decides: if it no longer holds baseline + rendered the user took over
+// (yield, edits win); otherwise the growth-only suffix is appended, or nothing
+// happens on a revision / empty suffix.
+test("planDraftWrite appends the growth suffix when the composer is untouched", () => {
+  // Baseline "base", rendered "hello", composer still "basehello": pure growth.
+  assert.deepEqual(planDraftWrite("hello", "hello world", "basehello", "base"), {
+    kind: "append",
+    suffix: " world",
+  });
+  // First write: nothing rendered yet, the composer holds the bare baseline.
+  assert.deepEqual(planDraftWrite("", "hello", "base", "base"), {
+    kind: "append",
+    suffix: "hello",
+  });
+  // An empty baseline behaves the same.
+  assert.deepEqual(planDraftWrite("", "hi", "", ""), { kind: "append", suffix: "hi" });
+});
+
+test("planDraftWrite yields when the user edited the composer (edits win)", () => {
+  // The user typed after the last write: the composer diverged from baseline +
+  // rendered, so dictation must stop writing even though the decode grew.
+  assert.deepEqual(planDraftWrite("hello", "hello world", "basehello USER", "base"), {
+    kind: "yield",
+  });
+  // The user cleared the composer.
+  assert.deepEqual(planDraftWrite("hello", "hello world", "", "base"), { kind: "yield" });
+  // A revision fresh decode does not rescue a diverged composer: yield wins.
+  assert.deepEqual(planDraftWrite("hello world", "hello there", "baseEDIT", "base"), {
+    kind: "yield",
+  });
+});
+
+test("planDraftWrite skips on a revision or an empty suffix", () => {
+  // The decode revised earlier words and the composer is untouched: skip.
+  assert.deepEqual(planDraftWrite("hello world", "hello there", "basehello world", "base"), {
+    kind: "none",
+  });
+  // The decode added nothing new (empty suffix): skip, no write.
+  assert.deepEqual(planDraftWrite("hello", "hello", "basehello", "base"), { kind: "none" });
+});
+
+// "Edits win" (issue #17): the composer no longer holds exactly baseline +
+// rendered draft, so the user edited it mid-session. finish() and discard() use
+// this to keep the user's text instead of replacing or restoring over it.
+test("userEdited detects when the composer diverges from the dictated text", () => {
+  // Untouched: the composer still holds baseline + rendered.
+  assert.equal(userEdited("base", "hello", "basehello"), false);
+  // Nothing rendered yet and the composer holds the bare baseline.
+  assert.equal(userEdited("base", "", "base"), false);
+  // The user typed after the draft.
+  assert.equal(userEdited("base", "hello", "basehello USER"), true);
+  // The user cleared the composer.
+  assert.equal(userEdited("base", "hello", ""), true);
+  // The user deleted part of the baseline.
+  assert.equal(userEdited("base", "", "bas"), true);
 });
 
 test("toUtteranceBytes exposes the samples as f32 little-endian bytes", () => {
