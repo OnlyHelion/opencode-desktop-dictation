@@ -11,6 +11,7 @@ import {
   hasNewSpeech,
   insertOutcome,
   markDecoded,
+  placeCorrection,
   planDraftWrite,
   spokenAfter,
   tickDecision,
@@ -370,6 +371,39 @@ test("spokenAfter anchors the seam on the rendered draft's END, not its start (#
   // the raw fast path: the punctuation placement differs.)
   assert.equal(spokenAfter("I go store", "I go , store and home"), "and home");
   assert.equal(spokenAfter("well , ok", "well ok now"), "now");
+});
+
+test("placeCorrection splices the final transcript over a uniquely located placed block (#23)", () => {
+  // Between-sessions gap fill: the session's words sit as ONE contiguous
+  // block mid-text and occur exactly once - the corrected final replaces the
+  // block in place, the user's layout is preserved.
+  assert.equal(
+    placeCorrection("alpha the quick bown fox beta", "the quick bown fox", "the quick brown fox"),
+    "alpha the quick brown fox beta",
+  );
+
+  // Block at the very start (no prefix to keep).
+  assert.equal(placeCorrection("hello world end", "hello world", "hello wörld"), "hello wörld end");
+
+  // The whole text is the block (empty baseline).
+  assert.equal(placeCorrection("bown fox", "bown fox", "brown fox"), "brown fox");
+
+  // Ambiguous: the block string also occurs in the baseline - the caller
+  // cannot know which occurrence is the placed block -> no correction.
+  assert.equal(placeCorrection("the cat the cat", "the cat", "a dog"), undefined);
+
+  // A substring collision counts as ambiguity too ("cat" inside "catalog").
+  assert.equal(placeCorrection("catalog the cat", "cat", "dog"), undefined);
+
+  // Scattered placement (mid-session clicks): the record's concatenation
+  // does not occur contiguously -> no correction.
+  assert.equal(
+    placeCorrection("alpha fox beta quick", "the quick fox", "the quick fox"),
+    undefined,
+  );
+
+  // Nothing rendered: nothing to correct.
+  assert.equal(placeCorrection("abc", "", "def"), undefined);
 });
 
 test("toUtteranceBytes exposes the samples as f32 little-endian bytes", () => {
