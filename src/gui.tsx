@@ -18,6 +18,7 @@ import {
   collectSamples,
   createLiveSession,
   insertOutcome,
+  lateDraftArrival,
   type LiveSessionState,
   LIVE_TICK_MS,
   markDecoded,
@@ -94,6 +95,9 @@ interface LiveSession {
   // across servers): the identity the per-tick guard compares against
   // ctx.sessions.current().
   sessionKey: string | undefined;
+  // The composer text captured at start: "" when dictation started inside
+  // the host's draft-load window, where issue #19 (F1) adopts the
+  // late-arriving stored draft into this field.
   baseline: string;
   // Everything spoken so far, in SPEECH ORDER (issue #20): a temporal record,
   // not a claim about the composer layout - the words may sit at the end
@@ -413,13 +417,33 @@ export default Plugin.define({
           notify({ title: STOP_SWITCH_NOTICE });
           return;
         }
+        const current = session.composer.text();
+        // Issue #19 (F1): dictation may have started inside the host's
+        // draft-load window - text() is "" until the stored draft hydrates,
+        // so the baseline captured at start was "" and the draft then
+        // ARRIVES LATE. While the session is untouched, the appearing text
+        // can only be the stored draft: adopt it as baseline + lastText.
+        // Keeps the change detection honest (the late draft is not a user
+        // edit - S3's false flag), cancel restores the stored draft instead
+        // of "", and the growth check compares against the true baseline.
+        if (
+          lateDraftArrival(
+            session.userEdited,
+            session.rendered,
+            session.baseline,
+            session.state.lastText,
+            current,
+          )
+        ) {
+          session.baseline = current;
+          session.state.lastText = current;
+        }
         // The composer-text check (issue #25): a divergence means the user
         // edited - keep filling at their cursor (the edit is never undone),
         // NOT a stop. An empty box WITH rendered words means the user cleared
         // it: deliberate silence, stop writing (the empty check runs first, so
         // an empty composer never receives inserts). Layout-agnostic: the
         // record may sit anywhere in the text.
-        const current = session.composer.text();
         const observation = textObservation(session.rendered, session.state.lastText, current);
         if (observation.kind === "stop-empty") {
           // Issue #26/#27: the meter is the primary clear detector (it stops
@@ -525,15 +549,25 @@ export default Plugin.define({
       // composer handle may be gone, and a failed restore must never break
       // the discard path.
       if (session !== undefined && !session.userEdited && session.stopped === undefined) {
-        try {
-          const current = session.composer.text();
-          // Skip the write when nothing was placed: setText would reset the
-          // cursor for no reason.
-          if (current !== session.baseline && current === session.state.lastText) {
-            session.composer.setText(session.baseline);
+        // Issue #19 (F3): the composer handle follows the route, and a
+        // switch between the last tick and this cancel is never seen by the
+        // per-tick guard - the restore write would land in the NEW session's
+        // composer (S6: coincidental text equality passes the lastText
+        // check). Mirror the tick guard: restore only while the routed
+        // session is still the one dictation started with. On a mismatch
+        // the old session's words stay (there is no safe write target) and
+        // cancel still toasts nothing.
+        if (ctx.sessions.current()?.key === session.sessionKey) {
+          try {
+            const current = session.composer.text();
+            // Skip the write when nothing was placed: setText would reset the
+            // cursor for no reason.
+            if (current !== session.baseline && current === session.state.lastText) {
+              session.composer.setText(session.baseline);
+            }
+          } catch {
+            // Best effort: stale composer at teardown.
           }
-        } catch {
-          // Best effort: stale composer at teardown.
         }
       }
       endRecording();
@@ -721,27 +755,61 @@ export default Plugin.define({
         await client.session.prompt({ sessionID: session.id, text });
         return;
       }
-      // Where the final text lands (issue #25). An edit made BETWEEN the last
-      // tick and finish (no tick saw it) must still win: the divergence check
-      // treats it as an edit, so the repair never erases it. An UNTOUCHED
-      // LINEAR live session replaces its draft in place: the composer held
-      // baseline + draft while dictating, and what the user keeps is baseline
-      // + final - no seam between draft and final (both are the same engine on
-      // the same recording, so the replacement refines the draft rather than
-      // rewriting it). Anything else - an edited-linear session (the user
-      // typed at the end, keeping the block contiguous so the splice repairs
-      // the dictation words and the typed tail survives), a CURSOR session
-      // (issue #20) whose words form ONE contiguous, uniquely locatable block
-      // (issue #23), or a race - repairs in place when it can. Scattered
-      // placements or a block broken by an edit inside it cannot be located:
-      // the words stay exactly where they were placed, SILENTLY (user
-      // decision: the "Dictation finished" notice was removed - the words are
-      // visible and the skip needs no toast). A non-live session keeps
-      // today's insert-at-cursor behavior exactly.
+      // Where the final text lands (issue #25, extended for issue #19). An
+      // edit made BETWEEN the last tick and finish (no tick saw it) must
+      // still win: the divergence check treats it as an edit, so the repair
+      // never erases it. The order of decisions:
+      // 1. NOTHING was ever placed (rendered === ""): deliver via insert -
+      //    the empty-record rule (issue #19, detail at the branch below).
+      // 2. An UNTOUCHED LINEAR live session replaces its draft in place: the
+      //    composer held baseline + draft while dictating, and what the user
+      //    keeps is baseline + final - no seam between draft and final (both
+      //    are the same engine on the same recording, so the replacement
+      //    refines the draft rather than rewriting it).
+      // 3. Anything else - an edited-linear session (the user typed at the
+      //    end, keeping the block contiguous so the splice repairs the
+      //    dictation words and the typed tail survives), a CURSOR session
+      //    (issue #20) whose words form ONE contiguous, uniquely locatable
+      //    block (issue #23), or a race - repairs in place via placeCorrection
+      //    when it can; a race WITH a recorded draft keeps today's behavior.
+      //    Scattered placements or a block broken by an edit inside it
+      //    cannot be located: the words stay exactly where they were placed,
+      //    SILENTLY (user decision: the "Dictation finished" notice was
+      //    removed - the words are visible and the skip needs no toast).
+      // A non-live session keeps today's insert-at-cursor behavior exactly.
       if (liveSession) {
+        // Issue #19 (F1) at delivery: the load may have settled between the
+        // last tick and finish - adopt the late-arriving stored draft before
+        // the edited/linear decision reads it, so delivery never mistakes a
+        // load for a divergence (S1).
+        const atDelivery = liveSession.composer.text();
+        if (
+          lateDraftArrival(
+            liveSession.userEdited,
+            liveSession.rendered,
+            liveSession.baseline,
+            liveSession.state.lastText,
+            atDelivery,
+          )
+        ) {
+          liveSession.baseline = atDelivery;
+          liveSession.state.lastText = atDelivery;
+        }
         const edited =
           liveSession.userEdited || liveSession.composer.text() !== liveSession.state.lastText;
-        if (!edited && liveSession.state.linear) {
+        if (liveSession.rendered === "") {
+          // Issue #19 (F2 + the S5/S5' rule): NOTHING was ever placed - a
+          // quick stop before the first tick, or a false race stop inside
+          // the load window (the queued insert is invisible to the plugin).
+          // There is no draft to repair in place and placeCorrection returns
+          // undefined for an empty record (the transcript would be silently
+          // dropped), so the final delivers via insert: queue-safe (a queued
+          // setText would REPLACE the stored draft - S2) and non-destructive
+          // (the user's text still wins; a race's unrecorded words merely
+          // get the corrected final appended - the accepted, decided wart).
+          liveSession.composer.insert(text);
+          liveSession.composer.focus();
+        } else if (!edited && liveSession.state.linear) {
           liveSession.composer.setText(assembleDraft(liveSession.baseline, text));
           liveSession.composer.focus();
         } else {

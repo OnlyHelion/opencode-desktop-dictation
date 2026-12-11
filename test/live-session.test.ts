@@ -10,6 +10,7 @@ import {
   extendDraft,
   hasNewSpeech,
   insertOutcome,
+  lateDraftArrival,
   markDecoded,
   placeCorrection,
   planDraftWrite,
@@ -482,6 +483,36 @@ test("textObservation is unchanged when the text did not move", () => {
     kind: "unchanged",
   });
   // A click does not change text: also unchanged (it redirects inserts, #20).
+});
+
+// Issue #19 (F1): dictation may start inside the host's draft-load window -
+// text() is "" until the stored draft hydrates and no API reveals a pending
+// load - so the baseline captured at start was "" and the draft then
+// arrives LATE. lateDraftArrival recognizes it: an untouched session plus
+// appeared text can only BE the stored draft; the glue adopts it as
+// baseline + lastText (the tick AND delivery both check - the load may
+// settle at either point).
+test("lateDraftArrival adopts a stored draft that arrives after the baseline was captured", () => {
+  // The load window at start: baseline "" (text() empty then), nothing
+  // rendered, no text observed - and the stored draft has now appeared.
+  assert.equal(lateDraftArrival(false, "", "", "", "my unsent prompt"), true);
+  // Still empty: nothing arrived yet. A quick stop before the load settles
+  // is the S2 timeline - the delivery rule handles it, adoption cannot.
+  assert.equal(lateDraftArrival(false, "", "", "", ""), false);
+});
+
+test("lateDraftArrival declines once the session is no longer untouched", () => {
+  // The user edited: the appearing text is THEIRS, not a late draft -
+  // adoption must not launder the edit flag.
+  assert.equal(lateDraftArrival(true, "", "", "", "my unsent prompt"), false);
+  // Words rendered: the text mixes draft and dictation, not a pure arrival.
+  assert.equal(lateDraftArrival(false, "hello", "", "", "my unsent prompt"), false);
+  // text() was NOT empty at start (a non-empty baseline): no load-window
+  // artifact at all.
+  assert.equal(lateDraftArrival(false, "", "base", "", "my unsent prompt"), false);
+  // Text was already observed at a tick (lastText non-empty): the arrival
+  // is not late.
+  assert.equal(lateDraftArrival(false, "", "", "base", "my unsent prompt"), false);
 });
 
 test("placeCorrection splices the final transcript over a uniquely located placed block (#23)", () => {

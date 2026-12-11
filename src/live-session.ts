@@ -475,6 +475,31 @@ export function textObservation(
   return { kind: "unchanged" };
 }
 
+// Issue #19 (F1): recognize the late-arriving stored draft, at the tick AND
+// at delivery. The host's composer text() is "" until the session's draft
+// hydrates and the plugin API has NO loaded-signal, so dictation started
+// inside that load window captures an empty baseline and the stored draft
+// then ARRIVES LATE - change detection alone cannot tell it from a user
+// edit. While the session is untouched - no edit flag, nothing rendered,
+// nothing observed yet, empty baseline - text appearing out of "" can only
+// be the stored draft: dictation has written nothing (nothing rendered) and
+// the user has not edited. Adoption is safe: the glue sets baseline +
+// lastText to the arrived text, which keeps the change detection honest
+// (the draft is not an edit - #19's false userEdited flag), lets cancel
+// restore the stored draft instead of "", and compares the growth/insert
+// accounting against the true baseline. Both call sites matter: the load
+// may settle between the last tick and delivery, and no API reveals a
+// pending load, so neither site can skip the check.
+export function lateDraftArrival(
+  userEdited: boolean,
+  rendered: string,
+  baseline: string,
+  lastText: string,
+  current: string,
+): boolean {
+  return !userEdited && rendered === "" && baseline === "" && lastText === "" && current !== "";
+}
+
 // What one tick should write to the composer, given the temporal record and
 // the fresh decode (issue #20 reshape). The keep-filling decision moved to the
 // glue: the tick reads the composer text and decides via textObservation (a
