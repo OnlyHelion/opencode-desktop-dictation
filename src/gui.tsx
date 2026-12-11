@@ -118,6 +118,11 @@ interface LiveSession {
   // Set by endLive() so an in-flight decode never writes after finish()/cancel().
   done: boolean;
   toasted: boolean;
+  // Diagnostics (issue #28): consecutive tick rejects - how many ticks in a
+  // row the growth rule turned down. Logged to the window console (which
+  // lands in Desktop's renderer.log), never acted on; a successful append
+  // resets it. A rising count is the freeze fingerprint for v0.6.1.
+  rejects: number;
   // The live path is over for this session: the server failed to start, or
   // died mid-session (poison-once - it is never retried within the session).
   // No more draft updates and no more tick calls; the session still runs to
@@ -358,7 +363,12 @@ export default Plugin.define({
         if (session.done) return;
         // An empty result keeps the last good draft (one bad update must not
         // ruin the dictation); the final pass repairs everything anyway.
-        if (text === "") return;
+        if (text === "") {
+          // Diagnostics (issue #28): window console.* lands in Desktop's
+          // renderer.log - evidence for the v0.6.1 hitch investigation.
+          console.log("[dictation] empty decode (last good draft kept)");
+          return;
+        }
         // Writing already stopped (a clear, a session switch or a race): the
         // user's context wins for the rest of the session. Recording, buffer
         // and the final pass keep running.
@@ -395,7 +405,16 @@ export default Plugin.define({
         // The pure growth decision: skip on a revision or an empty suffix,
         // otherwise the new suffix is ready to insert.
         const decision = planDraftWrite(session.rendered, text);
-        if (decision.kind === "none") return;
+        if (decision.kind === "none") {
+          // Diagnostics (issue #28): the consecutive-reject count IS the
+          // freeze fingerprint - a stable head revision the growth rule keeps
+          // turning down shows here as a rising count while words stop.
+          session.rejects += 1;
+          console.log(
+            `[dictation] tick rejected: no growth (rendered ${session.rendered.length} chars, decode ${text.length} chars, consecutive ${session.rejects})`,
+          );
+          return;
+        }
         // Insert at the host's cursor (non-destructive: the host does not
         // replace selected text). The first placement inserts too (issue
         // #20): the session's words follow the cursor from word one - the
@@ -416,6 +435,11 @@ export default Plugin.define({
         if (outcome.kind === "race") {
           // Never keep writing after a detected race (issue #25): the user
           // acted mid-write, so their text wins for the rest of the session.
+          // Diagnostics (issue #28): a race is the other SILENT way live
+          // words stop - log the lengths so the two suspects stay separate.
+          console.log(
+            `[dictation] race stop (before ${current.length} chars, after ${after.length} chars, suffix ${decision.suffix.length} chars)`,
+          );
           session.userEdited = true;
           session.stopped = "race";
           return;
@@ -423,12 +447,17 @@ export default Plugin.define({
         if (outcome.kind === "spatial") session.state.linear = false;
         session.rendered += decision.suffix;
         session.state.lastText = after;
+        session.rejects = 0;
       } catch (err) {
         // Mid-session death (or a failed start landing on this tick): the
         // draft side is over for this session - one toast, the last good
         // draft stays on screen, and the final pass still arrives.
         if (!session.done) {
-          poisonServer(session, err instanceof Error ? err.message : String(err));
+          const message = err instanceof Error ? err.message : String(err);
+          // Diagnostics (issue #28): the third way live words stop - the
+          // toast is not logged anywhere, so the reason goes to renderer.log.
+          console.log(`[dictation] session stopped writing (server death): ${message}`);
+          poisonServer(session, message);
         }
       } finally {
         session.state.busy = false;
@@ -571,6 +600,7 @@ export default Plugin.define({
             stopped: undefined,
             done: false,
             toasted: false,
+            rejects: 0,
             serverDown: false,
           }
         : undefined;
