@@ -48,9 +48,9 @@ const READY_POLL_MS = 250;
 // The websocket handshake once the port accepts.
 const CONNECT_TIMEOUT_MS = 10_000;
 
-// One whole-buffer decode. The 600 s cap decodes in ~24 s at RTF ~0.04, so
-// 60 s is generous headroom; a tick that exceeds it abandons the server (the
-// window toasts once, the final pass still delivers).
+// One whole-buffer decode. The 5-min (300 s) cap decodes in ~17 s (RTF rises
+// with length), so 60 s is generous headroom; a tick that exceeds it abandons
+// the server (the window toasts once, the final pass still delivers).
 const UTTERANCE_TIMEOUT_MS = 60_000;
 
 // Idle residency (ticket #10, spec Q10): after a dictation session the server
@@ -68,7 +68,8 @@ const MAX_LOG_BYTES = 64 * 1024;
 const FRAME_SPLIT_BYTES = 10240;
 
 // --max-utterance-length must cover the recording cap: an over-length
-// utterance REJECTS THE CONNECTION (the help says so). 600 s cap + 60 s slack.
+// utterance REJECTS THE CONNECTION (the help says so). 5-min (300 s) cap +
+// 60 s slack; both sit under the engine's ~400 s decodable ceiling.
 const MAX_UTTERANCE_SECONDS = MAX_SECONDS + 60;
 
 // The model type the offline CLI already uses: nemo_transducer single-loads
