@@ -71,8 +71,22 @@ const DECLINE_DESCRIPTION =
 // 2026-12-11) each fire at most once per session: both stop reasons end
 // the session through the same teardown, and the tick returns early once
 // `stopped` is set.
-const STOP_EMPTY_NOTICE = "Dictation stopped because you cleared the box.";
-const STOP_SWITCH_NOTICE = "Dictation stopped because you switched sessions.";
+// Issue #32: the host's toast TITLE is single-line by design (toast-v2-title
+// is nowrap + ellipsis - the embedded source wraps the title in
+// TruncatedText), so a long notice rides the WRAPPING description instead:
+// a short title + the detail (the SDK's intent; the decline toasts above
+// are the in-repo precedent). The two stop notices share the title safely -
+// Toasts.show only replaces a toast identical to one still showing (same
+// title, description, variant, duration, persistence, action labels), and
+// these differ in description.
+const STOP_EMPTY_NOTICE: ToastOptions = {
+  title: "Dictation stopped",
+  description: "You cleared the box.",
+};
+const STOP_SWITCH_NOTICE: ToastOptions = {
+  title: "Dictation stopped",
+  description: "You switched sessions. The words spoken so far stay in that session.",
+};
 
 const formatElapsed = (ms: number) => {
   const seconds = Math.floor(ms / 1000);
@@ -239,7 +253,7 @@ export default Plugin.define({
     // would have delivered nothing anyway).
     const stopForClear = (session: LiveSession) => {
       session.stopped = "empty";
-      notify({ title: STOP_EMPTY_NOTICE });
+      notify(STOP_EMPTY_NOTICE);
       discard();
     };
 
@@ -257,7 +271,7 @@ export default Plugin.define({
     // more than one beat) and the decode tick (backstop).
     const endForSwitch = (session: LiveSession) => {
       session.stopped = "switch";
-      notify({ title: STOP_SWITCH_NOTICE });
+      notify(STOP_SWITCH_NOTICE);
       discard();
     };
 
@@ -796,9 +810,14 @@ export default Plugin.define({
       if (!composer || !session) {
         await ctx.system.copy(text);
         // Issue #29: the transcript went to the clipboard, not the
-        // composer - stop the follow now.
+        // composer - stop the follow now. Issue #32: short title + wrapping
+        // description - the old single-line title truncated exactly where
+        // it mattered (the words were NOT lost, they are on the clipboard).
         stopFollow();
-        notify({ title: "No session open: transcript copied to clipboard" });
+        notify({
+          title: "Transcript copied to clipboard",
+          description: "No session was open to insert into.",
+        });
         return;
       }
       // A session that must not be delivered to gets NO delivery (issues
