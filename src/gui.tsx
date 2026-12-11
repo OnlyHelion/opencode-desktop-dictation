@@ -29,6 +29,7 @@ import {
   transcribeFinal,
   transcribeUtterance,
 } from "./live-server.ts";
+import { plainEnter, plainEscape } from "./keys.ts";
 import { type Recording, SOUND_LEVEL, record } from "./recorder.ts";
 import {
   downloadModel,
@@ -526,10 +527,32 @@ export default Plugin.define({
           label: `Listening ${formatElapsed(current.elapsed)}`,
           icon: current.heard ? "waveform" : "dash",
           tone: current.heard ? "success" : "warning",
-          title: current.heard ? "The mic hears you. Click to stop" : "No sound from the mic",
+          title: current.heard
+            ? "The mic hears you. Click to stop, Esc to cancel"
+            : "No sound from the mic. Click to stop, Esc to cancel",
           run: () => void toggle(),
         };
       },
+    });
+
+    // The visible cancel affordance (issue #14): one click discards the
+    // session - the composer returns to the baseline exactly, nothing is
+    // sent, no toast (spec #7, story 22; the palette command stays too).
+    // Shown only while recording: during the final pass the transcript
+    // still lands, so there is nothing left to cancel. Sorts after the
+    // listening pill (ties keep contribution order) and before the intro
+    // pill (order 1).
+    ctx.add(ComposerPill, {
+      id: "cancel",
+      show: (): ComposerPillView | undefined =>
+        status()?.kind === "dictating"
+          ? {
+              label: "Cancel",
+              icon: "close",
+              title: "Discard this recording - the text you had before stays",
+              run: () => discard(),
+            }
+          : undefined,
     });
 
     ctx.add(ComposerPill, {
@@ -557,20 +580,27 @@ export default Plugin.define({
       // already stopped, so here it only blocks the send. The capture phase
       // keeps the host's own Enter handler off the composer. Shift+Enter stays
       // a newline, and Enter during an IME composition commits the composition.
-      if (
-        event.key === "Enter" &&
-        !event.shiftKey &&
-        !event.ctrlKey &&
-        !event.metaKey &&
-        !event.altKey &&
-        !event.isComposing
-      ) {
+      if (plainEnter(event)) {
         if (recording || busy) {
           event.preventDefault();
           event.stopPropagation();
           if (recording) void toggle();
           return;
         }
+      }
+      // A plain Escape while recording cancels the session (issue #14):
+      // discard() restores the baseline exactly, sends nothing, toasts
+      // nothing (spec #7, story 22). Only while recording - during the final
+      // pass the transcript still lands, and any other time Escape belongs
+      // to the host (dialogs, the palette and panels close on it), so the
+      // key is never claimed outside the recording window. A push-to-talk
+      // hold is no exception: the release that follows finds no recording
+      // and no-ops (release()), so the cancelled session cannot resurrect.
+      if (plainEscape(event) && recording) {
+        event.preventDefault();
+        event.stopPropagation();
+        discard();
+        return;
       }
       if (!settings().pushToTalk) return;
       if (event.repeat || !ctx.keybinds.matches(recordCommand, event)) return;
