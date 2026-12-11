@@ -14,7 +14,9 @@ export interface Recording {
 
 // Records the microphone, then decodes and resamples to 16 kHz mono WAV for
 // the final pass. The analyser meter stays: the composer pill shows sound
-// from it. (The live-dictation microphone tap is gone with the live path.)
+// from it. When `options.onSamples` is given, the same stream is also tapped
+// for live dictation (see below); without it there is no tap and recording
+// behaves exactly as before.
 //
 // `options.deviceId` pins the recording to one microphone (exact match). When
 // that device is gone or unavailable the call falls back to the system default
@@ -24,6 +26,10 @@ export interface Recording {
 export async function record(options?: {
   deviceId?: string;
   onFallback?: (message: string) => void;
+  // Live-dictation tap: every tap block, at the AudioContext rate. The caller
+  // downsamples to 16 kHz on arrival (see live-session.ts). Providing this is
+  // what creates the ScriptProcessor tap; omitting it leaves recording alone.
+  onSamples?: (samples: Float32Array, sampleRate: number) => void;
 }): Promise<Recording> {
   const base = { channelCount: 1, echoCancellation: true, noiseSuppression: true };
   let stream: MediaStream;
@@ -50,7 +56,29 @@ export async function record(options?: {
   const source = meter.createMediaStreamSource(stream);
   source.connect(analyser);
   const samples = new Float32Array(analyser.fftSize);
+  // Live-dictation tap. ScriptProcessorNode is deprecated but functional, and
+  // the only tap that works from the single bundled gui-experimental.cjs:
+  // AudioWorklet needs a separate loadable module file, which this plugin does
+  // not ship. It only fires once it reaches the destination, so it goes through
+  // a zero-gain node and stays inaudible. The callback must stay cheap: it just
+  // copies the event buffer out (the browser reuses it) and hands it over.
+  let tap: ScriptProcessorNode | undefined;
+  if (options?.onSamples) {
+    const onSamples = options.onSamples;
+    const micRate = meter.sampleRate;
+    tap = meter.createScriptProcessor(4096, 1, 1);
+    const mute = meter.createGain();
+    mute.gain.value = 0;
+    source.connect(tap);
+    tap.connect(mute);
+    mute.connect(meter.destination);
+    tap.onaudioprocess = (event) => {
+      const input = event.inputBuffer.getChannelData(0);
+      onSamples(new Float32Array(input), micRate);
+    };
+  }
   const release = () => {
+    tap?.disconnect();
     stream.getTracks().forEach((track) => track.stop());
     void meter.close();
   };

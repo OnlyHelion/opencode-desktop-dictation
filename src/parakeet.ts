@@ -61,17 +61,24 @@ function findIn(dir: string, binary: string): string | undefined {
     .find(isExecutable);
 }
 
-// Searches for the engine binary: the managed runtime dir first (Desktop
-// starts with a minimal PATH), then PATH itself.
-export function findEngine(): string | undefined {
-  const managed = findIn(RUNTIME_DIR, ENGINE_BINARY);
+// Searches for an engine binary: the managed runtime dir first (Desktop
+// starts with a minimal PATH), then PATH itself. Pure discovery against the
+// two search roots; exported so the live dictation server binary (a sibling
+// of sherpa-onnx-offline.exe in the same runtime) uses the same lookup.
+export function findRuntimeBinary(binary: string): string | undefined {
+  const managed = findIn(RUNTIME_DIR, binary);
   if (managed !== undefined) return managed;
   for (const dir of (proc?.env.PATH ?? "").split(path.delimiter)) {
     if (!path.isAbsolute(dir)) continue;
-    const file = path.join(dir, ENGINE_BINARY);
+    const file = path.join(dir, binary);
     if (isExecutable(file)) return file;
   }
   return undefined;
+}
+
+// The final-pass engine binary.
+export function findEngine(): string | undefined {
+  return findRuntimeBinary(ENGINE_BINARY);
 }
 
 // The fixed Parakeet TDT 0.6b v3 int8 bundle, as extracted from its tarball:
