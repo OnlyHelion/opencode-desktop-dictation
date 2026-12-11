@@ -1,13 +1,22 @@
-# opencode-dictation
+# opencode-voice-dictation
 
-Local voice dictation for the [OpenCode](https://opencode.ai) Desktop app on Windows.
+<a href="https://opencode.ai">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://opencode.ai/brand/badges/opencode-works-with-a-dark-20.svg">
+    <img alt="Works with OpenCode" src="https://opencode.ai/brand/badges/opencode-works-with-a-light-20.svg" height="20">
+  </picture>
+</a>
+
+Offline voice dictation and speech to text for the [OpenCode](https://opencode.ai) Desktop app on
+Windows. Recognition is fully local - [Parakeet TDT 0.6b v3](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models)
+decoded by [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) at roughly 27x realtime on CPU - so
+no audio leaves your machine.
 
 ![Dictating a message into the OpenCode prompt](assets/demo.gif)
 
-- No audio leaves the machine.
-- One fixed speech model: [Parakeet TDT 0.6b v3](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models),
-  decoded by [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) at roughly 27x realtime on CPU.
-- Push-to-talk and auto-send options.
+- No audio leaves the machine: everything runs locally on your PC.
+- Push-to-talk, live dictation and auto-send options.
+- One fixed model covering 25 European languages; nothing to configure.
 - Desktop app only. It does not run in the terminal UI.
 
 ## Requirements
@@ -19,7 +28,7 @@ Local voice dictation for the [OpenCode](https://opencode.ai) Desktop app on Win
   release's reported digest, and extracted into `%LOCALAPPDATA%\opencode-dictation\sherpa` and
   `%LOCALAPPDATA%\opencode-dictation\models`.
 
-## Install
+## Install on Windows
 
 ```bash
 opencode plugin add github:OnlyHelion/opencode-voice-dictation
@@ -28,7 +37,7 @@ opencode plugin add github:OnlyHelion/opencode-voice-dictation
 Then restart Desktop. To load from a local checkout instead, put the repo's absolute path in the `plugins`
 list of `~/.config/opencode/opencode.jsonc`.
 
-## Usage
+## How to dictate
 
 Press `Ctrl+D` to start recording, and again to stop. A plain `Enter` also stops, and
 so does clicking the status pill; in push-to-talk, letting go of the shortcut stops. During the final pass,
@@ -40,7 +49,7 @@ While recording, a status pill above the composer shows the elapsed time (`Liste
 `Transcribing…` while the final pass runs; runtime and model downloads show `Downloading…`. The first
 recording also shows a one-time **Dictation settings** pill. Recordings stop at 5 minutes.
 
-## Settings
+## Dictation settings
 
 Open **Settings → Dictation**.
 
@@ -52,7 +61,7 @@ Open **Settings → Dictation**.
 | Live dictation     | Off            | Show words as you speak: they land at your cursor and refine when you stop (see [Live dictation](#live-dictation)). |
 | Input device       | System default | Which microphone to record from. System default follows your OS setting.                                            |
 
-## How it works
+## How offline recognition works
 
 - A spawned `sherpa-onnx-offline.exe` process runs the Parakeet model over the WAV. There is no model
   picker and no language setting - the model covers 25 European languages and detects the language
@@ -85,6 +94,17 @@ composer every couple of seconds, and the final pass after you stop refines it.
   happened.
 - **Cancel** (Escape, the Cancel pill, or the palette command) restores the pre-dictation text
   exactly - as long as you have not edited; once you have, your text stays.
+
+## Why local, in-app dictation
+
+- **Private and offline.** Cloud speech-to-text services and dictation apps ship your audio
+  somewhere; this plugin never does. Recognition runs in a local `sherpa-onnx` process on your PC.
+- **In-app, not system-wide.** Words land in the OpenCode Desktop prompt at your cursor - a
+  Wispr Flow-style experience inside OpenCode, without a system-wide app, a subscription or an
+  extra install. It complements system-wide dictation tools (including OpenCode's own hex app)
+  instead of replacing them.
+- **Honest limits.** Windows only; Desktop app only, no terminal UI; one fixed model (25 European
+  languages, detected from the audio); recordings capped at 5 minutes.
 
 ## Credits
 
