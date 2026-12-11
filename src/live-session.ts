@@ -328,6 +328,47 @@ export function planDraftWrite(
   return { kind: "append", suffix: growth.suffix };
 }
 
+// Auto-append delivery of post-edit speech (issue #21, user decision). When the
+// user takes over mid-dictation, the session yields (edits win) and recording
+// continues - but the words spoken after the takeover were delivered nowhere
+// (clipboard-only did not read as "added"). At session end those words are
+// appended to the end of the user's text: they were spoken last, so the end is
+// temporally right, and the user's edited text is never touched.
+//
+// spokenAfter(rendered, final) is the portion of the FINAL transcript beyond
+// the rendered draft (what the composer showed before the takeover): the raw
+// fast path when the final simply extends the rendered text, otherwise a
+// word-level longest-common-prefix on significant characters (sigOf) - the
+// appended tail is the final's raw words from the first differing word. The
+// raw fast path also covers mid-word continuation (the rendered last word is
+// a partial word the final completes): the slice continues the word in place.
+// A revised or rephrased word therefore appends with its revision (the
+// accepted seam caveat: in rare cases a word or two near the seam may
+// duplicate); an empty rendered draft appends the whole final. "" means
+// nothing new.
+export function spokenAfter(rendered: string, final: string): string {
+  if (rendered.trim() === "") return final;
+  if (final.startsWith(rendered)) return final.slice(rendered.length);
+  const renderedWords = wordsWithStart(rendered);
+  const finalWords = wordsWithStart(final);
+  const limit = Math.min(renderedWords.length, finalWords.length);
+  let aligned = 0;
+  while (aligned < limit && sigOf(renderedWords[aligned].text) === sigOf(finalWords[aligned].text))
+    aligned += 1;
+  if (aligned === finalWords.length) return "";
+  return final.slice(finalWords[aligned].start);
+}
+
+// The whitespace-separated words of text with their raw start offsets: the
+// appended tail is cut from the final at a word boundary, punctuation kept.
+function wordsWithStart(text: string): Array<{ text: string; start: number }> {
+  const words: Array<{ text: string; start: number }> = [];
+  const pattern = /\S+/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) words.push({ text: match[0], start: match.index });
+  return words;
+}
+
 // Downsample one tap block from the mic rate (44.1 or 48 kHz on most
 // machines) to 16 kHz. Linear interpolation is inaudibly different from a
 // proper resampler for speech, and keeps this dependency-free (the same

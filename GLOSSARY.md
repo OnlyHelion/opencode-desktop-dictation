@@ -42,6 +42,16 @@ _Avoid_: cleanup pass, revision, commit
 The point in a **dictation session** where the user takes over the composer -
 they type, select, clear, or move the cursor so a dictation **insert** would
 land mid-text. Dictation stops writing for the rest of the session (edits win:
-the user's text is kept and the **final pass** repair is skipped with a
-notice), while recording, the buffer and the final pass itself continue.
+the user's text is kept and the **final pass** repair is skipped), while
+recording, the buffer and the final pass itself continue. At session end the
+words spoken beyond the rendered draft are **auto-appended** at the end of the
+user's text (the seam is computed from the transcripts, so a word or two near
+the seam may duplicate).
 _Avoid_: pause, stop, abort
+
+**Auto-append**:
+The delivery of words spoken after a **yield**, at **dictation session** end:
+they are appended to the end of the user's text, which the append never
+touches. The seam between the **rendered draft** and the **final pass** is
+computed from the transcripts, so a word or two near the seam may duplicate.
+_Avoid_: clipboard delivery, paste step
