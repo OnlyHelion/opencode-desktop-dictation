@@ -13,6 +13,7 @@ import {
   markDecoded,
   placeCorrection,
   planDraftWrite,
+  tailRms,
   textObservation,
   tickDecision,
   toUtteranceBytes,
@@ -86,6 +87,40 @@ test("hasNewSpeech RMS-gates the tail after the watermark against SOUND_LEVEL", 
   // Loud audio after the watermark is new speech again.
   appendBlock(session, new Float32Array(1600).fill(0.5), 16000);
   assert.equal(hasNewSpeech(session), true);
+});
+
+// Issue #28 diagnostics: the gate-closed log line quotes the tail RMS, so
+// tailRms must measure exactly what hasNewSpeech gates on (the refactor
+// keeps one walk: hasNewSpeech IS tailRms > SOUND_LEVEL).
+test("tailRms measures the RMS of the tail after the watermark", () => {
+  const session = createLiveSession("");
+
+  // No audio at all: the tail is empty, the RMS is 0.
+  assert.equal(tailRms(session), 0);
+
+  // Before any send the whole buffer is the tail.
+  appendBlock(session, new Float32Array(1600).fill(0.5), 16000);
+  assert.ok(Math.abs(tailRms(session) - 0.5) < 1e-9);
+
+  // The watermark covers it: the old audio leaves the tail.
+  markDecoded(session);
+  assert.equal(tailRms(session), 0);
+
+  // A mixed tail: the RMS spans both blocks (sqrt of the mean square). The
+  // expectation mirrors tailRms exactly - the same float32 values, summed
+  // in the same order - so the comparison is bit-exact, not tolerance-based.
+  const loud = new Float32Array(1600).fill(0.3);
+  const quiet = new Float32Array(1600).fill(-0.4);
+  appendBlock(session, loud, 16000);
+  appendBlock(session, quiet, 16000);
+  let squares = 0;
+  for (const v of loud) squares += v * v;
+  for (const v of quiet) squares += v * v;
+  const expected = Math.sqrt(squares / (loud.length + quiet.length));
+  assert.equal(tailRms(session), expected);
+
+  // The gate and the diagnostic agree by construction.
+  assert.equal(hasNewSpeech(session), tailRms(session) > 0.01);
 });
 
 test("tickDecision skips while busy or silent, sends when there is new speech", () => {

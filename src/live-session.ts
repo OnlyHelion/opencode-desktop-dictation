@@ -83,11 +83,12 @@ export function markDecoded(state: LiveSessionState): void {
   state.decoded = state.sampleCount;
 }
 
-// True when audio arrived after the watermark that is loud enough to be
-// speech. The gate RMS-gates the tail (samples after `decoded`) against
-// SOUND_LEVEL - the same threshold the composer pill's heard indicator uses -
-// so a mid-sentence pause produces no churn and silence decodes nothing.
-export function hasNewSpeech(state: LiveSessionState): boolean {
+// The RMS of the tail after the watermark (samples after `decoded`):
+// exactly what the new-speech gate compares against SOUND_LEVEL. Exported
+// for the diagnostics (issue #28): the gate-closed log line quotes the tail
+// level, so a quiet-input freeze (soft speech never passing the gate) is
+// attributable from renderer.log.
+export function tailRms(state: LiveSessionState): number {
   let sumSquares = 0;
   let count = 0;
   let start = 0;
@@ -102,8 +103,16 @@ export function hasNewSpeech(state: LiveSessionState): boolean {
     count += Math.max(0, end - Math.max(from, start));
     start = end;
   }
-  if (count === 0) return false;
-  return Math.sqrt(sumSquares / count) > SOUND_LEVEL;
+  if (count === 0) return 0;
+  return Math.sqrt(sumSquares / count);
+}
+
+// True when audio arrived after the watermark that is loud enough to be
+// speech. The gate RMS-gates the tail against SOUND_LEVEL - the same
+// threshold the composer pill's heard indicator uses - so a mid-sentence
+// pause produces no churn and silence decodes nothing.
+export function hasNewSpeech(state: LiveSessionState): boolean {
+  return tailRms(state) > SOUND_LEVEL;
 }
 
 // What one tick should do. "busy": the previous decode is still running, skip

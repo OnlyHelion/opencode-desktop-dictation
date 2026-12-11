@@ -23,6 +23,7 @@ import {
   markDecoded,
   placeCorrection,
   planDraftWrite,
+  tailRms,
   textObservation,
   tickDecision,
   toUtteranceBytes,
@@ -123,6 +124,10 @@ interface LiveSession {
   // lands in Desktop's renderer.log), never acted on; a successful append
   // resets it. A rising count is the freeze fingerprint for v0.6.1.
   rejects: number;
+  // Diagnostics (issue #28): the gate-transition flag - true while a
+  // "silent" skip with audio appended has been logged. The gate-closed
+  // fingerprint fires once per closed->open transition, not per tick.
+  gateClosed: boolean;
   // The live path is over for this session: the server failed to start, or
   // died mid-session (poison-once - it is never retried within the session).
   // No more draft updates and no more tick calls; the session still runs to
@@ -326,7 +331,29 @@ export default Plugin.define({
       // over - no tick calls, no toasts. The final pass still delivers.
       if (session.serverDown) return;
       const decision = tickDecision(session.state);
-      if (decision !== "send") return; // busy or silent: skip, nothing consumed
+      if (decision !== "send") {
+        // Diagnostics (issue #28): the gate blind spot. A "silent" skip
+        // with audio appended since the watermark means the new-speech RMS
+        // gate closed on soft speech: live words freeze with no other
+        // trace (busy/silent skips are otherwise invisible in the log).
+        // Log the transition once with the tail RMS - the fingerprint.
+        if (
+          decision === "silent" &&
+          session.state.sampleCount > session.state.decoded &&
+          !session.gateClosed
+        ) {
+          session.gateClosed = true;
+          console.log(
+            `[dictation] gate closed: new audio below the sound gate (tail RMS ${tailRms(session.state).toFixed(4)} <= ${SOUND_LEVEL}); live words stop growing until speech passes it`,
+          );
+        }
+        return; // busy or silent: skip, nothing consumed
+      }
+      if (session.gateClosed) {
+        // The gate reopened (louder speech arrived): log the transition back.
+        session.gateClosed = false;
+        console.log("[dictation] gate reopened: new speech passes the sound gate");
+      }
       session.state.busy = true;
       const samples = collectSamples(session.state);
       // The send covers everything appended so far: advance the watermark so
@@ -601,6 +628,7 @@ export default Plugin.define({
             done: false,
             toasted: false,
             rejects: 0,
+            gateClosed: false,
             serverDown: false,
           }
         : undefined;
