@@ -538,21 +538,26 @@ export default Plugin.define({
         notify({ title: "No session open: transcript copied to clipboard" });
         return;
       }
-      // Edits win (issue #17): if the user took over the composer mid-dictation,
-      // their text stays exactly as-is and we deliver nothing - no auto-send,
-      // no draft replacement - because the auto-repair is skipped (the user's
-      // corrections are not in the audio, so the transcript cannot know them).
-      // A tick sets `yielded` when it sees the takeover; the divergence check
-      // also catches an edit made between the last tick and finish, so a final
-      // setText can never erase it. Notify instead of touching the composer.
+      // Edits win (issue #17, retest): if the user took over the composer
+      // mid-dictation, their text stays exactly as-is - no draft replacement,
+      // no auto-send. But the recording kept growing after the takeover, so
+      // the words spoken after it would otherwise be delivered nowhere: copy
+      // the FULL final transcript to the clipboard and say so. Appending it
+      // to the composer would need range-aware writes the host does not have
+      // (it would erase or scramble the user's edits), so the clipboard is
+      // the honest delivery. A tick sets `yielded` when it sees the takeover;
+      // the divergence check also catches an edit made between the last tick
+      // and finish, so a final setText can never erase it.
       if (
         liveSession &&
         (liveSession.yielded ||
           userEdited(liveSession.baseline, liveSession.rendered, liveSession.composer.text()))
       ) {
+        await ctx.system.copy(text);
         notify({
           title: "Dictation finished",
-          description: "Your edits were kept; auto-repair was skipped.",
+          description:
+            "Your edits were kept. The full transcript - including words spoken after you started editing - is on the clipboard.",
         });
         return;
       }
