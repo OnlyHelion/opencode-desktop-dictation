@@ -17,6 +17,7 @@ import {
   assembleDraft,
   collectSamples,
   createLiveSession,
+  insertOutcome,
   type LiveSessionState,
   LIVE_TICK_MS,
   markDecoded,
@@ -24,7 +25,6 @@ import {
   spokenAfter,
   tickDecision,
   toUtteranceBytes,
-  userEdited,
 } from "./live-session.ts";
 import {
   startLiveServer,
@@ -71,24 +71,26 @@ type Status =
   | { kind: "downloading"; what: string };
 
 // One live-draft session: the growing-buffer state (see live-session.ts) plus
-// the composer handle, the baseline text captured at start, the growth-only
-// rendered draft, and the lifecycle flags. `busy` lives in the state; the tick
-// skips while it is set.
+// the composer handle, the baseline text captured at start, the temporal
+// rendered record, and the lifecycle flags. `busy` lives in the state; the
+// tick skips while it is set.
 interface LiveSession {
   state: LiveSessionState;
   // The composer captured when dictation started: every live write goes to
   // this one, so existing text is never lost.
   composer: Composer;
   baseline: string;
-  // The growth-only draft rendered so far (issue #17): the text appended after
-  // the baseline, never rewritten mid-session. Revisions wait for the final
-  // pass. Empty until the first placement; also the "nothing placed yet" flag
-  // that selects the first-write mechanism (see runUtterance).
+  // Everything spoken so far, in SPEECH ORDER (issue #20): a temporal record,
+  // not a claim about the composer layout - the words may sit at the end
+  // (linear session) or scattered where the user's cursor placed them (cursor
+  // session). extendDraft and spokenAfter compare records, so placement is
+  // invisible to them. Empty until the first placement.
   rendered: string;
-  // Set once the user takes over the composer mid-dictation (typed, selected,
-  // cleared, or a bare cursor move redirected an insert): dictation stops
-  // writing there for the rest of the session - edits win. Recording, buffer
-  // and the final-pass plumbing continue. Survives to finish()/discard().
+  // Set once the user takes over the composer's TEXT mid-dictation - typed,
+  // deleted, cleared, sent or switched sessions (a click alone does NOT
+  // yield: it redirects inserts, issue #20): dictation stops writing there
+  // for the rest of the session - edits win. Recording, buffer and the
+  // final-pass plumbing continue. Survives to finish()/discard().
   yielded: boolean;
   // Set by endLive() so an in-flight decode never writes after finish()/cancel().
   done: boolean;
@@ -276,13 +278,17 @@ export default Plugin.define({
     };
 
     // Send one whole-buffer utterance and grow the draft with the result.
-    // Growth-only (issue #17): the rendered draft is never rewritten mid-session;
-    // a fresh decode that revises earlier words is skipped (the final pass
-    // repairs). Writes are non-destructive and yield the moment the user takes
-    // over the composer. Errors: toast at most once per session, freeze the
-    // draft at its last good text, stop ticking (the poisoned server is never
-    // retried within the session) - the final pass still delivers the full
-    // transcript.
+    // Growth-only (issue #17): the rendered record is never rewritten
+    // mid-session; a fresh decode that revises earlier words is skipped (the
+    // final pass repairs). Cursor-following placement (issue #20): every
+    // write is an insert at the host's cursor, so the words land where the
+    // user's cursor sits - the end for the default flow, mid-text when the
+    // user clicked a gap (before dictation, between sessions or between
+    // ticks). A click redirects inserts; a TEXT change (typing/deleting/
+    // clearing/sending/session switch) yields - edits win. Errors: toast at
+    // most once per session, freeze the draft at its last good text, stop
+    // ticking (the poisoned server is never retried within the session) -
+    // the final pass still delivers the full transcript.
     const runUtterance = async (session: LiveSession, samples: Float32Array) => {
       try {
         const text = await engine.transcribeUtterance({
@@ -298,45 +304,42 @@ export default Plugin.define({
         // writing here for the rest of the session (edits win). Recording,
         // buffer and the final pass keep running.
         if (session.yielded) return;
-        // The pure decision: yield if the composer diverged from baseline +
-        // rendered (the user typed/selected/cleared), skip on a revision or an
-        // empty suffix, otherwise append the growth suffix.
-        const decision = planDraftWrite(
-          session.rendered,
-          text,
-          session.composer.text(),
-          session.baseline,
-        );
-        if (decision.kind === "yield") {
+        // Change detection (issue #20): the composer text observed at the
+        // last tick. A click does not change text, so a divergence means
+        // the user typed/deleted/cleared/sent/switched sessions -> yield,
+        // edits win. Layout-agnostic: the record may sit anywhere in the
+        // text.
+        const current = session.composer.text();
+        if (current !== session.state.lastText) {
           session.yielded = true;
           return;
         }
+        // The pure growth decision: skip on a revision or an empty suffix,
+        // otherwise the new suffix is ready to insert.
+        const decision = planDraftWrite(session.rendered, text);
         if (decision.kind === "none") return;
-        // Pure growth at the end: render the suffix.
-        const next = session.rendered + decision.suffix;
-        if (session.rendered === "") {
-          // First placement. The pre-write check just verified the composer is
-          // unchanged (baseline alone), so it is "ours": place baseline + draft
-          // at the END deterministically with setText. insert() would instead
-          // land at the user's last cursor, which may sit mid-baseline.
-          session.composer.setText(assembleDraft(session.baseline, next));
-          session.rendered = next;
-          return;
-        }
-        // Later writes append at the cursor (non-destructive: the host does not
-        // replace selected text). Then verify the suffix landed where expected.
-        // A bare cursor move (a click with no typing) can redirect the insert
-        // mid-text, which the text-divergence pre-check cannot see.
+        // Insert at the host's cursor (non-destructive: the host does not
+        // replace selected text). The first placement inserts too (issue
+        // #20): the session's words follow the cursor from word one - the
+        // baseline is already in the composer, and a cursor the user placed
+        // before dictation (or between sessions) is where the words land.
         session.composer.insert(decision.suffix);
-        if (session.composer.text() !== assembleDraft(session.baseline, next)) {
-          // The insert did not land at the expected end (the cursor was
-          // mid-text, or a selection interfered). The suffix is now misplaced;
-          // removing it could erase a concurrent edit, so leave it and yield
-          // (edits win). The detection gap is documented for the retest.
+        // Post-insert accounting: the insert is a pure splice, so a length
+        // that grew by exactly the suffix means it landed cleanly; anything
+        // else is a race (the user acted mid-write) - yield, and the raced
+        // write is not recorded (removing it could erase a concurrent edit).
+        // A clean landing at the end keeps the session linear; a clean
+        // landing elsewhere is the cursor feature (issue #20), not a yield:
+        // the session becomes a cursor session and dictation keeps going.
+        const after = session.composer.text();
+        const outcome = insertOutcome(current, after, decision.suffix);
+        if (outcome.kind === "race") {
           session.yielded = true;
           return;
         }
-        session.rendered = next;
+        if (outcome.kind === "spatial") session.state.linear = false;
+        session.rendered += decision.suffix;
+        session.state.lastText = after;
       } catch (err) {
         // Mid-session death (or a failed start landing on this tick): the
         // draft side is over for this session - one toast, the last good
@@ -363,31 +366,32 @@ export default Plugin.define({
       const session = live;
       recording?.cancel();
       endLive();
-      // Cancel restores the composer to the baseline EXACTLY only while it
-      // still holds what dictation wrote (baseline + rendered draft): an
-      // abandoned dictation leaves no trace - no draft, no stray text (spec #7,
-      // story 22). Once the text diverges the user has edited it mid-dictation
-      // (or a misplaced suffix landed after a yield), so their text wins and the
-      // composer is left as-is rather than erased (issue #17, edits win). The
-      // restore runs AFTER endLive set done, so an in-flight decode can never
-      // write after it (runUtterance checks done before writing). A cancelled
-      // session toasts nothing. Best effort: at window teardown the composer
-      // handle may be gone, and a failed restore must never break the discard
-      // path.
-      if (session !== undefined) {
-        const current = session.composer.text();
-        // Restore the baseline only while the composer still holds exactly what
-        // dictation wrote (no user edits); once it diverges, edits win and the
-        // text is left as-is.
-        if (
-          !userEdited(session.baseline, session.rendered, current) &&
-          current !== session.baseline
-        ) {
-          try {
+      // Cancel restores the composer to the baseline EXACTLY: an abandoned
+      // dictation leaves no trace - no draft, no stray text (spec #7, story
+      // 22). While the session has not yielded AND the composer still holds
+      // what dictation last saw, it contains only the baseline plus dictation
+      // words (clicks redirect inserts but never change text; typing/
+      // deleting yields at the next tick), so setText(baseline) erases
+      // exactly them - safe in both layouts (issue #20: the words may sit
+      // mid-text). The lastText comparison closes the window a tick cannot:
+      // the user may have typed or deleted since the last tick without a tick
+      // seeing it yet - then their text wins and the composer is left as-is
+      // (edits win, issue #17). Once yielded, the same: the composer is left
+      // as-is. The restore runs AFTER endLive set done, so an in-flight
+      // decode can never write after it (runUtterance checks done before
+      // writing). A cancelled session toasts nothing. Best effort: at window
+      // teardown the composer handle may be gone, and a failed restore must
+      // never break the discard path.
+      if (session !== undefined && !session.yielded) {
+        try {
+          const current = session.composer.text();
+          // Skip the write when nothing was placed: setText would reset the
+          // cursor for no reason.
+          if (current !== session.baseline && current === session.state.lastText) {
             session.composer.setText(session.baseline);
-          } catch {
-            // Best effort: stale composer at teardown.
           }
+        } catch {
+          // Best effort: stale composer at teardown.
         }
       }
       endRecording();
@@ -465,12 +469,14 @@ export default Plugin.define({
       const deviceId = resolveInputDeviceId(settings().inputDeviceId);
       // With live dictation on, create the live session before record() so the
       // tap's first block has somewhere to land (the tap starts with the
-      // recording). The baseline is the composer text captured at start.
+      // recording). The baseline is the composer text captured at start: it
+      // seeds the session's change detection (lastText) too.
+      const baseline = composer.text();
       const liveSession: LiveSession | undefined = settings().liveDictation
         ? {
-            state: createLiveSession(),
+            state: createLiveSession(baseline),
             composer,
-            baseline: composer.text(),
+            baseline,
             rendered: "",
             yielded: false,
             done: false,
@@ -548,13 +554,13 @@ export default Plugin.define({
       // touches the edited text. spokenAfter computes the seam from the
       // transcripts (raw fast path, else word-level longest-common-prefix),
       // with the accepted caveat that a word or two near the seam may
-      // duplicate. A tick sets `yielded` when it sees the takeover; the
-      // divergence check also catches an edit made between the last tick and
-      // finish, so this write can never erase it.
+      // duplicate. A tick sets `yielded` when it sees a text change; the
+      // divergence check (the composer moved since the last tick observed
+      // it) also catches an edit made between the last tick and finish, so
+      // this write can never erase it.
       if (
         liveSession &&
-        (liveSession.yielded ||
-          userEdited(liveSession.baseline, liveSession.rendered, liveSession.composer.text()))
+        (liveSession.yielded || liveSession.composer.text() !== liveSession.state.lastText)
       ) {
         const spoken = spokenAfter(liveSession.rendered, text).trim();
         const current = liveSession.composer.text();
@@ -584,15 +590,27 @@ export default Plugin.define({
         await client.session.prompt({ sessionID: session.id, text });
         return;
       }
-      // Where the final text lands. A LIVE session replaces its draft in
-      // place: the composer held baseline + draft while dictating, and what
+      // Where the final text lands. A LINEAR live session replaces its draft
+      // in place: the composer held baseline + draft while dictating, and what
       // the user keeps is baseline + final - no seam between draft and final
       // (both are the same engine on the same recording, so the replacement
-      // refines the draft rather than rewriting it). A non-live session keeps
+      // refines the draft rather than rewriting it). A CURSOR session (issue
+      // #20) cannot be repaired in place - the API has no delete, and setText
+      // would flatten the layout the user's cursor created - so the words
+      // stay exactly where they were placed and the notice is honest about
+      // the automatic corrections not happening. A non-live session keeps
       // today's insert-at-cursor behavior exactly.
       if (liveSession) {
-        liveSession.composer.setText(assembleDraft(liveSession.baseline, text));
-        liveSession.composer.focus();
+        if (liveSession.state.linear) {
+          liveSession.composer.setText(assembleDraft(liveSession.baseline, text));
+          liveSession.composer.focus();
+        } else {
+          notify({
+            title: "Dictation finished",
+            description:
+              "Your words stay where your cursor placed them; automatic corrections are off in cursor mode.",
+          });
+        }
       } else {
         composer.insert(text);
         composer.focus();

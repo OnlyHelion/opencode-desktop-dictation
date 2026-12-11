@@ -1,7 +1,8 @@
 // Pure helpers for the live draft: no DOM, no process, node-testable.
 // One dictation session's growing buffer: the mic tap feeds blocks, each
 // downsampled to 16 kHz on arrival; every ~2 s tick re-decodes the whole
-// recording so far and replaces the live draft wholesale (spec #7).
+// recording so far and grows the draft (spec #7; growth-only since #17,
+// cursor-following placement since #20).
 
 import { SOUND_LEVEL } from "./recorder.ts";
 import { SAMPLE_RATE } from "./wav.ts";
@@ -23,10 +24,28 @@ export interface LiveSessionState {
   decoded: number;
   // True while a whole-buffer decode is in flight.
   busy: boolean;
+  // The composer text observed at the last tick (issue #20): the change-
+  // detection baseline. A click does not change text, so a divergence at
+  // tick time means the user typed/deleted/cleared/sent/switched sessions
+  // -> yield (edits win). Initialized to the session baseline at start.
+  lastText: string;
+  // True while every dictation insert has landed at the end of the composer
+  // text (issue #20). One insert cleanly redirected to the user's cursor
+  // (mid-text) makes the session a cursor session: linear turns false for
+  // good, and the final pass keeps the words as placed instead of repairing
+  // them in place.
+  linear: boolean;
 }
 
-export function createLiveSession(): LiveSessionState {
-  return { blocks: [], sampleCount: 0, decoded: 0, busy: false };
+export function createLiveSession(baseline: string): LiveSessionState {
+  return {
+    blocks: [],
+    sampleCount: 0,
+    decoded: 0,
+    busy: false,
+    lastText: baseline,
+    linear: true,
+  };
 }
 
 // Feed one tap block: downsample from the mic rate to 16 kHz on arrival and
@@ -102,26 +121,23 @@ export function toUtteranceBytes(samples: Float32Array): Uint8Array {
   return new Uint8Array(samples.buffer, samples.byteOffset, samples.byteLength);
 }
 
-// The live draft renders in-composer: the baseline (composer text captured at
-// session start) plus the draft, concatenated directly. The draft sits after
+// The LINEAR layout (issue #17): the baseline (composer text captured at
+// session start) plus the draft, concatenated directly - the draft sits after
 // the existing text, so it is never lost (spec #7, in-composer rendering).
+// A cursor session (issue #20) places words at the user's cursor instead;
+// this assembly describes the linear layout only (the final-pass repair).
 export function assembleDraft(baseline: string, draft: string): string {
   return baseline + draft;
 }
 
-// "Edits win" (issue #17): true when the composer no longer holds exactly what
-// dictation wrote (baseline + rendered draft), i.e. the user edited it
-// mid-session - typed, selected, cleared, or a misplaced suffix landed after a
-// yield. The tick pre-check, finish() and discard() all gate on this to keep the
-// user's text instead of writing over it.
-export function userEdited(baseline: string, rendered: string, currentText: string): boolean {
-  return currentText !== assembleDraft(baseline, rendered);
-}
-
-// Growth-only draft rendering (issue #17, refined for issue #18). The
-// rendered draft is never rewritten mid-session: words already rendered stay
-// exactly as they are, new words land at the end, and the text the user may
-// have read (or positioned their cursor against) is stable.
+// Growth-only draft rendering (issue #17, refined for issue #18). Since
+// issue #20 the rendered draft is a TEMPORAL record of the speech so far, in
+// speech order - not a claim about the composer layout: words land at the
+// host's cursor (the end for the default flow, mid-text when the user
+// clicked), and this growth logic never sees placement. The record is never
+// rewritten mid-session: words already recorded stay exactly as they are,
+// new words append to the record, and the text the user may have read (or
+// positioned their cursor against) is stable.
 //
 // A fresh whole-buffer decode EXTENDS the rendered draft when it still
 // contains the rendered words in order. The head comparison ignores
@@ -303,29 +319,39 @@ function recoverSingleRevision(rendered: string, fresh: string): DraftGrowth | u
   return suffix === "" ? undefined : { kind: "extend", suffix };
 }
 
-// What one tick should write to the composer, given the growth-only draft, the
-// fresh decode, the composer text the tick observes, and the baseline.
-//
-// "yield" wins over everything: if the composer no longer holds baseline +
-// rendered, the user took over mid-dictation (typed, selected, cleared, or a
-// bare cursor move redirected a previous insert), so dictation stops writing
-// for the rest of the session - edits win. "none" skips the tick (a revision,
-// or the decode adds nothing new). "append" carries the pure-growth suffix to
-// render at the cursor. The post-write check (did the insert actually land
-// where we expected?) needs the host's reply, so it stays in the glue, not here.
-export type DraftWrite = { kind: "yield" } | { kind: "none" } | { kind: "append"; suffix: string };
+// What one tick should write to the composer, given the temporal record and
+// the fresh decode (issue #20 reshape). The yield decision moved to the glue:
+// the tick compares the composer text with the last observed text (lastText)
+// - a click does not change text, so a divergence means the user
+// typed/deleted/cleared/sent/switched sessions (edits win, issue #17). The
+// growth decision stays pure: "none" skips the tick (a revision, or the
+// decode adds nothing new), "append" carries the pure-growth suffix to insert
+// at the host's cursor. Where the insert lands is accounted for AFTER the
+// write (insertOutcome), never planned here.
+export type DraftWrite = { kind: "none" } | { kind: "append"; suffix: string };
 
-export function planDraftWrite(
-  rendered: string,
-  fresh: string,
-  currentText: string,
-  baseline: string,
-): DraftWrite {
-  // Edits win: the composer diverged from what dictation last wrote.
-  if (userEdited(baseline, rendered, currentText)) return { kind: "yield" };
+export function planDraftWrite(rendered: string, fresh: string): DraftWrite {
   const growth = extendDraft(rendered, fresh);
   if (growth.kind === "revision" || growth.suffix === "") return { kind: "none" };
   return { kind: "append", suffix: growth.suffix };
+}
+
+// What one composer.insert() did (issue #20): the insert is a pure splice at
+// the host's cursor (it never deletes), so the text before and after it
+// account for the write. "race": the length did not grow by exactly the
+// suffix - the user acted mid-write (typed/deleted between the tick's read
+// and the insert) - the session yields and the raced write is not recorded
+// (removing it could erase a concurrent edit). "linear": the suffix landed
+// at the end (after === before + suffix) - the insert extended the text
+// where the draft already sat. "spatial": the suffix landed cleanly but
+// elsewhere - the user's cursor redirected it mid-text. That redirect is the
+// feature (issue #20), not a yield: the session becomes a cursor session and
+// dictation keeps going at the cursor.
+export type InsertOutcome = { kind: "race" } | { kind: "linear" } | { kind: "spatial" };
+
+export function insertOutcome(before: string, after: string, suffix: string): InsertOutcome {
+  if (after.length !== before.length + suffix.length) return { kind: "race" };
+  return after === before + suffix ? { kind: "linear" } : { kind: "spatial" };
 }
 
 // Auto-append delivery of post-edit speech (issue #21, user decision). When the

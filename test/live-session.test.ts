@@ -9,12 +9,12 @@ import {
   downsample,
   extendDraft,
   hasNewSpeech,
+  insertOutcome,
   markDecoded,
   planDraftWrite,
   spokenAfter,
   tickDecision,
   toUtteranceBytes,
-  userEdited,
 } from "../src/live-session.ts";
 
 // Unit tests for the window-half live-session module's pure exports. The tap
@@ -41,7 +41,7 @@ test("downsample converts a mic-rate block to 16 kHz by linear interpolation", (
 });
 
 test("appendBlock downsamples on arrival and accounts the growing buffer", () => {
-  const session = createLiveSession();
+  const session = createLiveSession("");
   assert.equal(session.sampleCount, 0);
 
   // A 48 kHz tap block is downsampled to 16 kHz on arrival: floor(3000/3).
@@ -65,7 +65,7 @@ test("appendBlock downsamples on arrival and accounts the growing buffer", () =>
 });
 
 test("hasNewSpeech RMS-gates the tail after the watermark against SOUND_LEVEL", () => {
-  const session = createLiveSession();
+  const session = createLiveSession("");
 
   // An empty buffer has no new speech.
   assert.equal(hasNewSpeech(session), false);
@@ -88,7 +88,7 @@ test("hasNewSpeech RMS-gates the tail after the watermark against SOUND_LEVEL", 
 });
 
 test("tickDecision skips while busy or silent, sends when there is new speech", () => {
-  const session = createLiveSession();
+  const session = createLiveSession("");
 
   // Nothing appended yet: silent (nothing new to decode).
   assert.equal(tickDecision(session), "silent");
@@ -106,6 +106,20 @@ test("tickDecision skips while busy or silent, sends when there is new speech", 
   session.busy = false;
   markDecoded(session);
   assert.equal(tickDecision(session), "silent");
+});
+
+// Issue #20: the session state carries the composer-text accounting the tick
+// flow needs. lastText starts at the baseline (the composer text captured at
+// start); a session begins linear (every insert lands at the end until one is
+// redirected to the user's cursor mid-text).
+test("createLiveSession seeds the change detection and the linear flag from the baseline", () => {
+  const session = createLiveSession("base text");
+  assert.equal(session.lastText, "base text");
+  assert.equal(session.linear, true);
+  assert.equal(session.busy, false);
+  assert.equal(session.decoded, 0);
+  assert.equal(session.sampleCount, 0);
+  assert.deepEqual(session.blocks, []);
 });
 
 test("assembleDraft renders baseline + draft so existing text is never lost", () => {
@@ -247,82 +261,63 @@ test("extendDraft blocks rephrases and duplicating shifts", () => {
   assert.deepEqual(extendDraft("I spoke", "I spent"), { kind: "revision" });
 });
 
-// The per-tick composer write decision (issue #17). The composer text the tick
-// observes decides: if it no longer holds baseline + rendered the user took over
-// (yield, edits win); otherwise the growth-only suffix is appended, or nothing
-// happens on a revision / empty suffix.
-test("planDraftWrite appends the growth suffix when the composer is untouched", () => {
-  // Baseline "base", rendered "hello", composer still "basehello": pure growth.
-  assert.deepEqual(planDraftWrite("hello", "hello world", "basehello", "base"), {
-    kind: "append",
-    suffix: " world",
-  });
-  // First write: nothing rendered yet, the composer holds the bare baseline.
-  assert.deepEqual(planDraftWrite("", "hello", "base", "base"), {
-    kind: "append",
-    suffix: "hello",
-  });
-  // An empty baseline behaves the same.
-  assert.deepEqual(planDraftWrite("", "hi", "", ""), { kind: "append", suffix: "hi" });
-});
-
-test("planDraftWrite yields when the user edited the composer (edits win)", () => {
-  // The user typed after the last write: the composer diverged from baseline +
-  // rendered, so dictation must stop writing even though the decode grew.
-  assert.deepEqual(planDraftWrite("hello", "hello world", "basehello USER", "base"), {
-    kind: "yield",
-  });
-  // The user cleared the composer.
-  assert.deepEqual(planDraftWrite("hello", "hello world", "", "base"), { kind: "yield" });
-  // A revision fresh decode does not rescue a diverged composer: yield wins.
-  assert.deepEqual(planDraftWrite("hello world", "hello there", "baseEDIT", "base"), {
-    kind: "yield",
-  });
+// The per-tick composer write decision (issue #17, reshaped for issue #20):
+// the growth decision is pure - "append" carries the growth suffix to insert
+// at the host's cursor, "none" skips the tick (a revision or an empty
+// suffix). The yield decision moved to the glue: the tick compares the
+// composer text with the last observed text (lastText); a click does not
+// change text, so a divergence means the user typed/deleted/cleared/sent/
+// switched sessions (edits win).
+test("planDraftWrite appends the growth suffix", () => {
+  // Pure growth: only the new suffix renders.
+  assert.deepEqual(planDraftWrite("hello", "hello world"), { kind: "append", suffix: " world" });
+  // First write: nothing rendered yet, the whole decode is the suffix.
+  assert.deepEqual(planDraftWrite("", "hello"), { kind: "append", suffix: "hello" });
 });
 
 test("planDraftWrite skips on a revision or an empty suffix", () => {
-  // The decode revised earlier words and the composer is untouched: skip.
-  assert.deepEqual(planDraftWrite("hello world", "hello there", "basehello world", "base"), {
-    kind: "none",
-  });
+  // The decode revised earlier words: skip, the final pass repairs.
+  assert.deepEqual(planDraftWrite("hello world", "hello there"), { kind: "none" });
   // The decode added nothing new (empty suffix): skip, no write.
-  assert.deepEqual(planDraftWrite("hello", "hello", "basehello", "base"), { kind: "none" });
+  assert.deepEqual(planDraftWrite("hello", "hello"), { kind: "none" });
 });
 
-test("planDraftWrite appends through the #18 growth paths when the composer is untouched", () => {
+test("planDraftWrite appends through the #18 growth paths", () => {
   // Punctuation retro-fit in the head with a new tail: append the tail.
-  assert.deepEqual(
-    planDraftWrite("hello world", "hello, world and more", "basehello world", "base"),
-    {
-      kind: "append",
-      suffix: " and more",
-    },
-  );
+  assert.deepEqual(planDraftWrite("hello world", "hello, world and more"), {
+    kind: "append",
+    suffix: " and more",
+  });
   // Single-word revision recovery: append the decoded words beyond rendered.
-  assert.deepEqual(planDraftWrite("I spoke", "I spent about an hour", "baseI spoke", "base"), {
+  assert.deepEqual(planDraftWrite("I spoke", "I spent about an hour"), {
     kind: "append",
     suffix: " about an hour",
   });
-  // The revision recovery never overrides a user edit: yield still wins.
-  assert.deepEqual(planDraftWrite("I spoke", "I spent about an hour", "baseI spoke USER", "base"), {
-    kind: "yield",
-  });
 });
 
-// "Edits win" (issue #17): the composer no longer holds exactly baseline +
-// rendered draft, so the user edited it mid-session. finish() and discard() use
-// this to keep the user's text instead of replacing or restoring over it.
-test("userEdited detects when the composer diverges from the dictated text", () => {
-  // Untouched: the composer still holds baseline + rendered.
-  assert.equal(userEdited("base", "hello", "basehello"), false);
-  // Nothing rendered yet and the composer holds the bare baseline.
-  assert.equal(userEdited("base", "", "base"), false);
-  // The user typed after the draft.
-  assert.equal(userEdited("base", "hello", "basehello USER"), true);
-  // The user cleared the composer.
-  assert.equal(userEdited("base", "hello", ""), true);
-  // The user deleted part of the baseline.
-  assert.equal(userEdited("base", "", "bas"), true);
+// The post-insert accounting (issue #20): composer.insert() is a pure splice
+// at the host's cursor (it never deletes), so the text before and after the
+// write decide what happened - a clean landing at the end (the session stays
+// linear), a clean landing elsewhere (the cursor redirect: the feature), or a
+// race (the user acted mid-write; the length did not grow by exactly the
+// suffix -> yield, and the raced write is not recorded).
+test("insertOutcome accounts for where the suffix landed", () => {
+  // Landed at the end: the text grew by exactly the suffix at the end.
+  assert.deepEqual(insertOutcome("base hello", "base hello world", " world"), { kind: "linear" });
+  // The first placement at the end of an empty composer.
+  assert.deepEqual(insertOutcome("", "hello", "hello"), { kind: "linear" });
+  // Mid-word continuation at the end: same accounting, still linear.
+  assert.deepEqual(insertOutcome("the c", "the cat sat", "at sat"), { kind: "linear" });
+  // Redirected mid-text: a clean splice, but NOT at the end - the user's
+  // cursor placed it there (issue #20), not a race.
+  assert.deepEqual(insertOutcome("alpha beta gamma", "alpha beta new words gamma", "new words "), {
+    kind: "spatial",
+  });
+  // Raced: the user typed a char between the tick's read and the insert -
+  // the length grew by the suffix plus one.
+  assert.deepEqual(insertOutcome("base", "baseXhello", "hello"), { kind: "race" });
+  // Raced: a concurrent delete shrank the text below the accounting.
+  assert.deepEqual(insertOutcome("base hello", "ase hello", "hello"), { kind: "race" });
 });
 
 test("spokenAfter returns the words of the final transcript beyond the rendered draft", () => {
