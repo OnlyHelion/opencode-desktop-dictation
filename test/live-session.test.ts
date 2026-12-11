@@ -10,6 +10,7 @@ import {
   extendDraft,
   hasNewSpeech,
   insertOutcome,
+  joinWithSpace,
   lateDraftArrival,
   markDecoded,
   placeCorrection,
@@ -167,8 +168,42 @@ test("assembleDraft renders baseline + draft so existing text is never lost", ()
   assert.equal(assembleDraft("", "hello"), "hello");
   // An empty draft (nothing decoded yet) is the baseline alone.
   assert.equal(assembleDraft("existing text", ""), "existing text");
-  // Concatenation is direct: the baseline is preserved exactly as captured.
-  assert.equal(assembleDraft("ab", "cd"), "abcd");
+  // Issue #30: the join carries the separator rule - a baseline that does
+  // not end in whitespace gets exactly one space before the draft (the
+  // existing text is still preserved exactly; only the join changes).
+  assert.equal(assembleDraft("ab", "cd"), "ab cd");
+  // Punctuation at the baseline end does not suppress the space: the
+  // dictated words are a new utterance.
+  assert.equal(assembleDraft("prompt.", "hello"), "prompt. hello");
+});
+
+// Issue #30: the separator rule behind assembleDraft and the insert
+// fix-ups. Dictated words joining onto existing text that does not end in
+// whitespace used to render raw ("my unsent prompthello there"). The rule:
+// exactly one space when NEITHER side carries whitespace at the boundary;
+// existing whitespace is never collapsed or doubled; an empty side gets no
+// added space; punctuation at the baseline end does not suppress it.
+test("joinWithSpace separates a non-empty baseline from the first dictated word", () => {
+  // The user-confirmed symptom: "my unsent prompt" + "hello there".
+  assert.equal(joinWithSpace("my unsent prompt", "hello there"), "my unsent prompt hello there");
+  // Punctuation at the baseline end does not suppress the space.
+  assert.equal(joinWithSpace("prompt.", "hello"), "prompt. hello");
+  // Whitespace at the boundary is never doubled: a whitespace-ending
+  // baseline joins raw...
+  assert.equal(joinWithSpace("prompt ", "hello"), "prompt hello");
+  // ...and so does a whitespace-leading draft.
+  assert.equal(joinWithSpace("prompt", " hello"), "prompt hello");
+  // ...and existing whitespace on both sides is neither collapsed nor
+  // doubled.
+  assert.equal(joinWithSpace("prompt ", " hello"), "prompt  hello");
+});
+
+test("joinWithSpace adds nothing when a side is empty", () => {
+  // An empty baseline gets no leading space.
+  assert.equal(joinWithSpace("", "hello there"), "hello there");
+  // Nothing dictated: the existing text stands alone (no trailing space).
+  assert.equal(joinWithSpace("existing text", ""), "existing text");
+  assert.equal(joinWithSpace("", ""), "");
 });
 
 // Growth-only rendering (issue #17): the live draft is never rewritten

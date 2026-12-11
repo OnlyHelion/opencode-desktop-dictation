@@ -18,6 +18,7 @@ import {
   collectSamples,
   createLiveSession,
   insertOutcome,
+  joinWithSpace,
   lateDraftArrival,
   type LiveSessionState,
   LIVE_TICK_MS,
@@ -560,8 +561,26 @@ export default Plugin.define({
           return;
         }
         if (outcome.kind === "spatial") session.state.linear = false;
+        // Issue #30: the first words landing at the end of non-empty text
+        // that does not end in whitespace used to join raw ("my unsent
+        // prompthello there"). The insert is a pure splice at the host's
+        // cursor and the Composer API has no caret accessor, so the
+        // boundary is only known AFTER a verified end landing: a linear
+        // outcome proves the text before the cursor was exactly `current`,
+        // and the seam's joined form becomes the landed text. One extra
+        // store write on the first words only (rendered === "" - later
+        // suffixes carry the decode's own spacing, or are mid-word
+        // continuations the growth rules own); a spatial or race outcome
+        // never takes the fixup, so mid-text placement is unchanged (the
+        // cursor feature stands). The separator is not part of the spoken
+        // record: rendered grows by the suffix alone.
+        let landed = after;
+        if (outcome.kind === "linear" && session.rendered === "") {
+          landed = joinWithSpace(current, decision.suffix);
+          if (landed !== after) session.composer.setText(landed);
+        }
         session.rendered += decision.suffix;
-        session.state.lastText = after;
+        session.state.lastText = landed;
         session.rejects = 0;
         // Issue #29: poke the follow after a cleanly landed insert. The
         // ResizeObserver on the editor is the primary trigger; this
@@ -923,7 +942,20 @@ export default Plugin.define({
           // setText would REPLACE the stored draft - S2) and non-destructive
           // (the user's text still wins; a race's unrecorded words merely
           // get the corrected final appended - the accepted, decided wart).
+          // Issue #30 applies the same verified fixup as the tick: the
+          // transcript joining the end of non-whitespace text used to render
+          // raw, and the fixup fires only on a verified linear landing
+          // (after === before + text) with a non-empty `before` - the #19
+          // load-window timeline reads "" there (the rule never fires) and
+          // keeps the pure queue-safe insert; a fired fixup's setText
+          // carries the visible draft, so the stored draft is never lost.
+          const before = liveSession.composer.text();
           liveSession.composer.insert(text);
+          const after = liveSession.composer.text();
+          if (after === before + text) {
+            const landed = joinWithSpace(before, text);
+            if (landed !== after) liveSession.composer.setText(landed);
+          }
           liveSession.composer.focus();
         } else if (!edited && liveSession.state.linear) {
           liveSession.composer.setText(assembleDraft(liveSession.baseline, text));

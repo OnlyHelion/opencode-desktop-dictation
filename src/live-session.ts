@@ -134,13 +134,30 @@ export function toUtteranceBytes(samples: Float32Array): Uint8Array {
   return new Uint8Array(samples.buffer, samples.byteOffset, samples.byteLength);
 }
 
+// Issue #30: the separator rule between existing text and dictated words.
+// Dictation words joining onto text that does not end in whitespace used to
+// render raw ("my unsent prompthello there"). The rule (user decision):
+// exactly ONE space between a non-empty existing text and the first
+// dictated word when NEITHER side already carries whitespace at the
+// boundary. Punctuation at the existing text's end does NOT suppress the
+// space - dictated words are a new utterance ("prompt. hello" is right,
+// "prompt.hello" is as wrong as "prompthello"). Existing whitespace is
+// never collapsed or doubled, and an empty side gets no added space.
+export function joinWithSpace(left: string, right: string): string {
+  if (left === "" || right === "") return left + right;
+  if (/\s$/.test(left) || /^\s/.test(right)) return left + right;
+  return left + " " + right;
+}
+
 // The LINEAR layout (issue #17): the baseline (composer text captured at
-// session start) plus the draft, concatenated directly - the draft sits after
-// the existing text, so it is never lost (spec #7, in-composer rendering).
-// A cursor session (issue #20) places words at the user's cursor instead;
-// this assembly describes the linear layout only (the final-pass repair).
+// session start) plus the draft - the draft sits after the existing text, so
+// it is never lost (spec #7, in-composer rendering). The join carries the
+// issue #30 separator rule (joinWithSpace): a baseline that does not end in
+// whitespace gets exactly one space before the draft. A cursor session
+// (issue #20) places words at the user's cursor instead; this assembly
+// describes the linear layout only (the final-pass repair).
 export function assembleDraft(baseline: string, draft: string): string {
-  return baseline + draft;
+  return joinWithSpace(baseline, draft);
 }
 
 // Growth-only draft rendering (issue #17, refined for issue #18). Since
