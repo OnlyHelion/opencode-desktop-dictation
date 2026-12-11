@@ -655,7 +655,11 @@ export default Plugin.define({
 
     onCleanup(discard);
 
-    const recordKeys = () => ctx.keybinds.keybind(recordCommand).join("");
+    // The key names for the plain-text Hold notice. The host displays keybinds
+    // as per-part keycap chips (Ui.Keybind; the settings page does the same),
+    // so there is no host text convention to copy - join with " + ", the
+    // Windows convention (issue #34: join("") read "CtrlD").
+    const recordKeys = () => ctx.keybinds.keybind(recordCommand).join(" + ");
 
     // True when the engine runtime and the speech model are ready, after
     // optional confirmed downloads. Each download is asked for once, shows its
