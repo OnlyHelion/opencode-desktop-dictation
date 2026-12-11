@@ -80,6 +80,12 @@ interface LiveSession {
   // Set by endLive() so an in-flight decode never writes after finish()/cancel().
   done: boolean;
   toasted: boolean;
+  // The live path is over for this session: the server failed to start, or
+  // died mid-session (poison-once - it is never retried within the session).
+  // No more draft updates and no more tick calls; the session still runs to
+  // the final pass, which delivers via the CLI fallback (stories 17, 18: a
+  // live hiccup never costs the user their words).
+  serverDown: boolean;
 }
 
 // One recording in, one transcript out: the final pass carries only the wav.
@@ -93,6 +99,14 @@ const TranscribeInput = Schema.Struct({
 const UtteranceInput = Schema.Struct({
   samples: Schema.Uint8Array,
   sampleRate: Schema.Number,
+});
+
+// The live-server start result: ok=false means "run the session final-only"
+// (one toast with the reason, no draft updates; the final pass still
+// delivers via the CLI fallback).
+const StartOutput = Schema.Struct({
+  ok: Schema.Boolean,
+  reason: Schema.optional(Schema.String),
 });
 
 // Presence of the engine runtime and of the fixed speech model bundle, plus
@@ -115,9 +129,10 @@ const DictationIpc = Ipc.define({
     transcribe: { input: TranscribeInput, output: Schema.String },
     // Live draft: start/stop the resident server, and one whole-buffer
     // utterance per tick. startLiveServer/stopLiveServer never throw (a live
-    // hiccup must not break dictation); transcribeUtterance throws readable
-    // errors the window toasts at most once per session.
-    startLiveServer: { output: Schema.Boolean },
+    // hiccup must not break dictation): a failed start returns { ok: false,
+    // reason } and the window runs the session final-only. transcribeUtterance
+    // throws readable errors the window toasts at most once per session.
+    startLiveServer: { output: StartOutput },
     stopLiveServer: {},
     transcribeUtterance: { input: UtteranceInput, output: Schema.String },
   },
@@ -168,10 +183,12 @@ export default Plugin.define({
 
     // Stop the live draft: the tick timer stops and any in-flight decode is
     // forbidden to write to the composer afterwards (session.done).
-    // `keepServer` leaves the resident server running: finish() rides it for
-    // the final decode and stops it once that settles (ticket #9); discard()
-    // (cancel, window teardown) stops it now. Fire-and-forget - with no slot
-    // the main side no-ops.
+    // `keepServer` (finish()): the resident server is left to the main half -
+    // transcribeFinal turns it into an idle resident (~120 s window) once the
+    // final decode settles, so the next session can start instantly (ticket
+    // #10). !keepServer (discard(): cancel, window teardown): stop the server
+    // now - an abandoned session does not get to hold its RAM. Fire-and-forget
+    // - with no slot the main side no-ops.
     const endLive = (keepServer = false) => {
       if (liveTimer !== undefined) {
         clearInterval(liveTimer);
@@ -183,11 +200,52 @@ export default Plugin.define({
       if (!keepServer) void engine.stopLiveServer().catch(() => {});
     };
 
+    // Stop this session's tick timer: the server is down and the draft side
+    // is over (the final pass still delivers). Only clears the timer when it
+    // is this session's - a newer session owns any current timer.
+    const stopTicking = (session: LiveSession) => {
+      if (session === live && liveTimer !== undefined) {
+        clearInterval(liveTimer);
+        liveTimer = undefined;
+      }
+    };
+
+    // Warm the resident server at session start. Inside the idle window this
+    // returns instantly (reuse). A failed start means ONE clear toast (reason
+    // verbatim) and a final-only session: no draft updates, no retry spam -
+    // the final pass still delivers via the CLI fallback. The shared
+    // `toasted` flag keeps the count at exactly one even when an in-flight
+    // tick fails on the same start.
+    const warmServer = async (session: LiveSession) => {
+      let result: { ok: boolean; reason?: string } | undefined;
+      try {
+        result = await engine.startLiveServer();
+      } catch {
+        // startLiveServer never throws by contract; a transport failure is
+        // treated as a start failure.
+      }
+      if (session.done) return;
+      if (result === undefined || !result.ok) {
+        session.serverDown = true;
+        stopTicking(session);
+        if (!session.toasted) {
+          session.toasted = true;
+          notify({
+            title: result?.reason ?? "Live dictation server failed to start",
+            variant: "error",
+          });
+        }
+      }
+    };
+
     // One live-draft tick: re-decode the whole buffer when there is new speech
     // and the previous decode is not still running. The growing-buffer design
     // means every send covers the whole recording so far, so skipping a tick
     // (busy or silent) loses nothing - the next send re-decodes everything.
     const liveTick = (session: LiveSession) => {
+      // Server down (start failed or died mid-session): the draft side is
+      // over - no tick calls, no toasts. The final pass still delivers.
+      if (session.serverDown) return;
       const decision = tickDecision(session.state);
       if (decision !== "send") return; // busy or silent: skip, nothing consumed
       session.state.busy = true;
@@ -199,8 +257,9 @@ export default Plugin.define({
     };
 
     // Send one whole-buffer utterance and replace the draft with the result.
-    // Errors: toast at most once per session, then keep the last good draft -
-    // the final pass still delivers the full transcript.
+    // Errors: toast at most once per session, freeze the draft at its last
+    // good text, stop ticking (the poisoned server is never retried within
+    // the session) - the final pass still delivers the full transcript.
     const runUtterance = async (session: LiveSession, samples: Float32Array) => {
       try {
         const text = await engine.transcribeUtterance({
@@ -218,9 +277,16 @@ export default Plugin.define({
         // cursor/range read, so range-aware writes are impossible.
         session.composer.setText(assembleDraft(session.baseline, session.draft));
       } catch (err) {
-        if (!session.done && !session.toasted) {
-          session.toasted = true;
-          notify({ title: err instanceof Error ? err.message : String(err), variant: "error" });
+        // Mid-session death (or a failed start landing on this tick): the
+        // draft side is over for this session - one toast, the last good
+        // draft stays on screen, and the final pass still arrives.
+        if (!session.done) {
+          session.serverDown = true;
+          stopTicking(session);
+          if (!session.toasted) {
+            session.toasted = true;
+            notify({ title: err instanceof Error ? err.message : String(err), variant: "error" });
+          }
         }
       } finally {
         session.state.busy = false;
@@ -322,6 +388,7 @@ export default Plugin.define({
             draft: "",
             done: false,
             toasted: false,
+            serverDown: false,
           }
         : undefined;
       recording = await record({
@@ -341,11 +408,12 @@ export default Plugin.define({
       if (liveSession) {
         live = liveSession;
         liveTimer = setInterval(() => liveTick(liveSession), LIVE_TICK_MS);
-        // Warm the resident server so its model load overlaps the first seconds
-        // of speech. Fire-and-forget: transcribeUtterance waits for the start,
-        // and a failed start just means no live draft this session (the final
-        // pass still delivers).
-        void engine.startLiveServer().catch(() => {});
+        // Warm the resident server so its model load overlaps the first
+        // seconds of speech. Inside the idle window this returns instantly
+        // (reuse of the previous session's server). Fire-and-forget: a
+        // failed start means one toast and a final-only session (the final
+        // pass still delivers); transcribeUtterance waits out the warm-up.
+        void warmServer(liveSession);
       }
     };
 
@@ -353,7 +421,10 @@ export default Plugin.define({
       // End the live draft first: the tick timer stops and any in-flight decode
       // is forbidden to write to the composer afterwards. The resident server
       // stays alive through the final decode - it rides the decode when it can
-      // (ticket #9) - and stops only once the decode settles below.
+      // (ticket #9) - and the main half turns it into an idle resident once
+      // the decode settles (ticket #10): no stop call here; the ~120 s window
+      // and the auto-stop live on the main side, so the next session can
+      // start instantly and the RAM is released after the window.
       const liveSession = live;
       endLive(true);
       endRecording();
@@ -366,10 +437,6 @@ export default Plugin.define({
         text = await engine.transcribe({ wav: await current.stop() });
       } finally {
         setStatus(undefined);
-        // The final decode has settled: the server can go. Fire-and-forget -
-        // with no slot (live off, start failed, or the ride fell back to the
-        // CLI) the main side no-ops, so nothing is orphaned on any path.
-        void engine.stopLiveServer().catch(() => {});
       }
       if (!text) {
         // Nothing to transcribe: the trim found no sample above the sound
@@ -606,8 +673,9 @@ export default Plugin.define({
       transcribe: async ({ wav }) => transcribeFinal(wav),
 
       // The live draft. start/stop never throw (a live hiccup must not break
-      // dictation); an utterance failure throws a readable error the window
-      // toasts once and the final pass still delivers.
+      // dictation): start returns { ok, reason? } - ok=false runs the session
+      // final-only with one toast; an utterance failure throws a readable
+      // error the window toasts once and the final pass still delivers.
       startLiveServer: () => startLiveServer(),
       stopLiveServer: () => stopLiveServer(),
       transcribeUtterance: ({ samples, sampleRate }) =>
