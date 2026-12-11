@@ -64,8 +64,8 @@ const DECLINE_DESCRIPTION =
 // One-time notices for the issue #25 write-stops (plain, informational: no
 // variant). Each fires at most once per session: the tick returns early once
 // `stopped` is set, so a second stop reason never re-notifies.
-const STOP_EMPTY_NOTICE = "Dictation stopped when you cleared the box.";
-const STOP_SWITCH_NOTICE = "Dictation stopped when you switched sessions.";
+const STOP_EMPTY_NOTICE = "Dictation stopped because you cleared the box.";
+const STOP_SWITCH_NOTICE = "Dictation stopped because you switched sessions.";
 
 const formatElapsed = (ms: number) => {
   const seconds = Math.floor(ms / 1000);
@@ -546,7 +546,7 @@ export default Plugin.define({
     const start = async (hold: boolean) => {
       const composer = ctx.screen.current()?.composer;
       if (!composer) {
-        notify({ title: "Open a session first", variant: "error" });
+        notify({ title: "Dictation needs an open session", variant: "error" });
         return;
       }
       if (!(await ready())) return;
