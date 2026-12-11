@@ -13,7 +13,7 @@ import {
   markDecoded,
   placeCorrection,
   planDraftWrite,
-  spokenAfter,
+  textObservation,
   tickDecision,
   toUtteranceBytes,
 } from "../src/live-session.ts";
@@ -353,10 +353,10 @@ test("extendDraft keeps the sig norms unchanged on the LCS path (#24)", () => {
 // The per-tick composer write decision (issue #17, reshaped for issue #20):
 // the growth decision is pure - "append" carries the growth suffix to insert
 // at the host's cursor, "none" skips the tick (a revision or an empty
-// suffix). The yield decision moved to the glue: the tick compares the
-// composer text with the last observed text (lastText); a click does not
-// change text, so a divergence means the user typed/deleted/cleared/sent/
-// switched sessions (edits win).
+// suffix). The keep-filling decision moved to the glue: the tick reads the
+// composer text and decides via textObservation (a click does not change
+// text, so a divergence means the user typed/deleted - keep filling at their
+// cursor, issue #25).
 test("planDraftWrite appends the growth suffix", () => {
   // Pure growth: only the new suffix renders.
   assert.deepEqual(planDraftWrite("hello", "hello world"), { kind: "append", suffix: " world" });
@@ -389,7 +389,7 @@ test("planDraftWrite appends through the #18 growth paths", () => {
 // write decide what happened - a clean landing at the end (the session stays
 // linear), a clean landing elsewhere (the cursor redirect: the feature), or a
 // race (the user acted mid-write; the length did not grow by exactly the
-// suffix -> yield, and the raced write is not recorded).
+// suffix -> stop writing, and the raced write is not recorded).
 test("insertOutcome accounts for where the suffix landed", () => {
   // Landed at the end: the text grew by exactly the suffix at the end.
   assert.deepEqual(insertOutcome("base hello", "base hello world", " world"), { kind: "linear" });
@@ -409,56 +409,44 @@ test("insertOutcome accounts for where the suffix landed", () => {
   assert.deepEqual(insertOutcome("base hello", "ase hello", "hello"), { kind: "race" });
 });
 
-test("spokenAfter returns the words of the final transcript beyond the rendered draft", () => {
-  // Nothing rendered: everything spoken is "after".
-  assert.equal(spokenAfter("", "hello there"), "hello there");
-  // Raw fast path: the final extends the rendered text verbatim - the tail is
-  // returned raw (punctuation kept, caller trims the seam).
-  assert.equal(spokenAfter("hello", "hello world"), " world");
-  // Nothing new: the final matches the rendered draft.
-  assert.equal(spokenAfter("hello world", "hello world"), "");
-
-  // Punctuation, case and whitespace never block alignment: the appended tail
-  // is the final's raw words from the first differing word.
-  assert.equal(spokenAfter("Hello world.", "hello world, and more"), "and more");
-
-  // Mid-word continuation: the rendered draft ends on a partial word the
-  // final completes - the raw slice continues the word, never duplicates it.
-  assert.equal(spokenAfter("I like pie", "I like pies and cake"), "s and cake");
-
-  // A revised word at the seam: the revision and everything after it append
-  // (the accepted seam caveat of issue #21 - the edited text is never touched,
-  // a word or two near the seam may duplicate).
-  assert.equal(spokenAfter("I like pie", "I like rice and cake"), "rice and cake");
-
-  // A rephrase anchors on the last common word: only the final's tail after
-  // it appends (no duplication of the common word).
-  assert.equal(spokenAfter("the cat sat", "a cat is sitting"), "is sitting");
-
-  // The final shrank below the rendered draft: nothing new to append.
-  assert.equal(spokenAfter("hello world foo", "hello world"), "");
+// The tick's composer-text check (issue #25): keep filling at the user's cursor
+// after an edit, but stop writing when the user clears the box. The empty check
+// runs before the keep-filling path, so an empty composer never receives inserts.
+test("textObservation stops writing when the user clears a box that had words", () => {
+  // Words were rendered and the box is now empty: deliberate silence.
+  assert.deepEqual(textObservation("hello world", "base hello world", ""), { kind: "stop-empty" });
+  // Whitespace-only counts as empty.
+  assert.deepEqual(textObservation("hello world", "base hello world", "   \n "), {
+    kind: "stop-empty",
+  });
 });
 
-test("spokenAfter anchors the seam on the rendered draft's END, not its start (#22)", () => {
-  // A single early revision in the final decode must NOT dump the tail: the
-  // old longest-common-PREFIX stopped at "gonna"/"going" and appended
-  // everything from there on - most of it already on screen (retest 3 test
-  // B: "it all just got doubled up"). The word-level LCS seam anchors on
-  // rendered's LAST matched word, so only the genuinely new words append.
-  const rendered = "Alright, I'm gonna be speaking a little bit here";
-  const final = "Alright, I'm going to be speaking a little bit here and we'll see what happens";
-  assert.equal(spokenAfter(rendered, final), "and we'll see what happens");
+test("textObservation does not stop an empty box that never rendered words", () => {
+  // Nothing rendered yet: an empty box is just the starting point, not a clear
+  // (the empty-baseline first-tick case). lastText === current, so unchanged.
+  assert.deepEqual(textObservation("", "", ""), { kind: "unchanged" });
+  // A non-empty baseline with nothing rendered and an empty box: a divergence
+  // (the user cleared the baseline), but NOT a stop-empty - no words were placed.
+  assert.deepEqual(textObservation("", "base", ""), { kind: "edited" });
+});
 
-  // A revision at the rendered end: the revised word appends with its
-  // revision (the accepted seam caveat - a word near the seam may
-  // duplicate), nothing before it does.
-  assert.equal(spokenAfter("one two three", "one two fours"), "fours");
+test("textObservation keeps filling when the user edits (types or deletes)", () => {
+  // The user typed at the end: the text diverged from lastText.
+  assert.deepEqual(textObservation("hello", "base hello", "base hello and more"), {
+    kind: "edited",
+  });
+  // The user deleted mid-text: also a divergence, still keep filling.
+  assert.deepEqual(textObservation("hello world", "base hello world", "base helloworld"), {
+    kind: "edited",
+  });
+});
 
-  // Punctuation-only words never anchor or block the seam: stray commas are
-  // skipped on both sides and the tail starts at the next real word. (Not
-  // the raw fast path: the punctuation placement differs.)
-  assert.equal(spokenAfter("I go store", "I go , store and home"), "and home");
-  assert.equal(spokenAfter("well , ok", "well ok now"), "now");
+test("textObservation is unchanged when the text did not move", () => {
+  // No edit: the composer still holds what the last tick observed.
+  assert.deepEqual(textObservation("hello world", "base hello world", "base hello world"), {
+    kind: "unchanged",
+  });
+  // A click does not change text: also unchanged (it redirects inserts, #20).
 });
 
 test("placeCorrection splices the final transcript over a uniquely located placed block (#23)", () => {

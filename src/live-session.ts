@@ -2,7 +2,8 @@
 // One dictation session's growing buffer: the mic tap feeds blocks, each
 // downsampled to 16 kHz on arrival; every ~2 s tick re-decodes the whole
 // recording so far and grows the draft (spec #7; growth-only since #17,
-// cursor-following placement since #20).
+// cursor-following placement since #20, keep-filling at the user's cursor
+// after mid-dictation edits since #25).
 
 import { SOUND_LEVEL } from "./recorder.ts";
 import { SAMPLE_RATE } from "./wav.ts";
@@ -26,8 +27,11 @@ export interface LiveSessionState {
   busy: boolean;
   // The composer text observed at the last tick (issue #20): the change-
   // detection baseline. A click does not change text, so a divergence at
-  // tick time means the user typed/deleted/cleared/sent/switched sessions
-  // -> yield (edits win). Initialized to the session baseline at start.
+  // tick time means the user edited (typed/deleted) - issue #25: dictation
+  // KEEPS FILLING at their cursor (the edit is never undone), NOT a stop. A
+  // clear (stop-on-empty) and a session switch (the identity guard) are
+  // handled separately and DO stop writing. Initialized to the session
+  // baseline at start.
   lastText: string;
   // True while every dictation insert has landed at the end of the composer
   // text (issue #20). One insert cleanly redirected to the user's cursor
@@ -438,15 +442,38 @@ function boundarySuffix(
   return suffix === "" ? undefined : { kind: "extend", suffix };
 }
 
+// What the tick's composer-text check decides (issue #25). The tick reads the
+// composer text and compares it with the rendered record and the last observed
+// text (lastText). A click does not change text, so a divergence means the
+// user edited (typed/deleted): dictation KEEPS FILLING at their cursor - the
+// edit is never undone, dictation only ever adds. An empty box WITH rendered
+// words means the user cleared it: deliberate silence, stop writing. The
+// stop-empty check runs BEFORE the keep-filling path, so an empty composer
+// never receives inserts - but a box that was empty all along (nothing
+// rendered yet) is not a clear, it is just the starting point. "unchanged":
+// the text moved not at all, nothing to flag. (The session-identity guard is
+// glue, not here: it compares the routed session with the one dictation
+// started with, and must run before this check - a switch is not an edit.)
+export type TextObservation = { kind: "stop-empty" } | { kind: "edited" } | { kind: "unchanged" };
+
+export function textObservation(
+  rendered: string,
+  lastText: string,
+  current: string,
+): TextObservation {
+  if (current.trim() === "" && rendered !== "") return { kind: "stop-empty" };
+  if (current !== lastText) return { kind: "edited" };
+  return { kind: "unchanged" };
+}
+
 // What one tick should write to the composer, given the temporal record and
-// the fresh decode (issue #20 reshape). The yield decision moved to the glue:
-// the tick compares the composer text with the last observed text (lastText)
-// - a click does not change text, so a divergence means the user
-// typed/deleted/cleared/sent/switched sessions (edits win, issue #17). The
-// growth decision stays pure: "none" skips the tick (a revision, or the
-// decode adds nothing new), "append" carries the pure-growth suffix to insert
-// at the host's cursor. Where the insert lands is accounted for AFTER the
-// write (insertOutcome), never planned here.
+// the fresh decode (issue #20 reshape). The keep-filling decision moved to the
+// glue: the tick reads the composer text and decides via textObservation (a
+// divergence means the user edited - keep filling at their cursor, issue
+// #25). The growth decision stays pure: "none" skips the tick (a revision, or
+// the decode adds nothing new), "append" carries the pure-growth suffix to
+// insert at the host's cursor. Where the insert lands is accounted for AFTER
+// the write (insertOutcome), never planned here.
 export type DraftWrite = { kind: "none" } | { kind: "append"; suffix: string };
 
 export function planDraftWrite(rendered: string, fresh: string): DraftWrite {
@@ -459,13 +486,14 @@ export function planDraftWrite(rendered: string, fresh: string): DraftWrite {
 // the host's cursor (it never deletes), so the text before and after it
 // account for the write. "race": the length did not grow by exactly the
 // suffix - the user acted mid-write (typed/deleted between the tick's read
-// and the insert) - the session yields and the raced write is not recorded
-// (removing it could erase a concurrent edit). "linear": the suffix landed
-// at the end (after === before + suffix) - the insert extended the text
-// where the draft already sat. "spatial": the suffix landed cleanly but
-// elsewhere - the user's cursor redirected it mid-text. That redirect is the
-// feature (issue #20), not a yield: the session becomes a cursor session and
-// dictation keeps going at the cursor.
+// and the insert) - the session stops writing for the rest of it (issue
+// #25) and the raced write is not recorded (removing it could erase a
+// concurrent edit). "linear": the suffix landed at the end (after === before
+// + suffix) - the insert extended the text where the draft already sat.
+// "spatial": the suffix landed cleanly but elsewhere - the user's cursor
+// redirected it mid-text. That redirect is the feature (issue #20), not a
+// stop: the session becomes a cursor session and dictation keeps going at
+// the cursor.
 export type InsertOutcome = { kind: "race" } | { kind: "linear" } | { kind: "spatial" };
 
 export function insertOutcome(before: string, after: string, suffix: string): InsertOutcome {
@@ -473,53 +501,15 @@ export function insertOutcome(before: string, after: string, suffix: string): In
   return after === before + suffix ? { kind: "linear" } : { kind: "spatial" };
 }
 
-// Auto-append delivery of post-edit speech (issue #21, user decision). When the
-// user takes over mid-dictation, the session yields (edits win) and recording
-// continues - but the words spoken after the takeover were delivered nowhere
-// (clipboard-only did not read as "added"). At session end those words are
-// appended to the end of the user's text: they were spoken last, so the end is
-// temporally right, and the user's edited text is never touched.
-//
-// spokenAfter(rendered, final) is the portion of the FINAL transcript beyond
-// the rendered draft (what the composer showed before the takeover): the raw
-// fast paths when the final simply extends the rendered text, otherwise a
-// word-level seam anchored on the rendered draft's END (issue #22). The
-// seam is the longest common subsequence of words on significant characters
-// (sigOf): the appended tail starts after the LAST rendered word that the
-// final still holds. Anchoring on the end - not a longest-common-PREFIX from
-// the start - is what keeps a single early revision from dumping the whole
-// tail: retest 3 saw "gonna" -> "going to" in the final decode append
-// everything from that word on, most of it already on screen ("it all just
-// got doubled up"). Punctuation-only words carry an empty sig and never
-// anchor the seam; a word the final revised appends with its revision (the
-// accepted caveat: a word or two near the seam may duplicate); a rephrase
-// with nothing in common appends the whole final. The raw fast path also
-// covers mid-word continuation (the rendered last word is a partial word the
-// final completes): the slice continues the word in place. "" means nothing
-// new.
-export function spokenAfter(rendered: string, final: string): string {
-  if (rendered.trim() === "") return final;
-  if (final.startsWith(rendered)) return final.slice(rendered.length);
-  const renderedWords = wordsWithStart(rendered);
-  const finalWords = wordsWithStart(final);
-  const alignment = alignWords(
-    renderedWords.map((word) => sigOf(word.text)),
-    finalWords.map((word) => sigOf(word.text)),
-  );
-  if (alignment.seam === -1) return final;
-  if (alignment.seam >= finalWords.length) return "";
-  return final.slice(finalWords[alignment.seam].start);
-}
-
-// What one word-level LCS alignment produced (shared by the #22 seam and the
-// #24 growth recovery): matched = how many rendered words the fresh text still
-// holds, lastMatch = the index of the last matched rendered word (-1 when none
-// matched), seam = the index in the fresh words of the first word AFTER the
-// last matched rendered word (-1 when nothing matched). Longest common
-// subsequence over significant-character norms: the rendered words sit in the
-// fresh text in speech order (growth-only), so the LCS is the alignment both
-// consumers need. Punctuation-only words (empty norm) never match - they
-// carry no speech and must not anchor anything.
+// What one word-level LCS alignment produced (the #24 growth recovery):
+// matched = how many rendered words the fresh text still holds, lastMatch =
+// the index of the last matched rendered word (-1 when none matched), seam =
+// the index in the fresh words of the first word AFTER the last matched
+// rendered word (-1 when nothing matched). Longest common subsequence over
+// significant-character norms: the rendered words sit in the fresh text in
+// speech order (growth-only), so the LCS is the alignment the recovery needs.
+// Punctuation-only words (empty norm) never match - they carry no speech and
+// must not anchor anything.
 interface WordAlignment {
   matched: number;
   lastMatch: number;
@@ -562,16 +552,6 @@ function alignWords(rNorm: string[], fNorm: string[]): WordAlignment {
     }
   }
   return { matched, lastMatch, seam };
-}
-
-// The whitespace-separated words of text with their raw start offsets: the
-// appended tail is cut from the final at a word boundary, punctuation kept.
-function wordsWithStart(text: string): Array<{ text: string; start: number }> {
-  const words: Array<{ text: string; start: number }> = [];
-  const pattern = /\S+/g;
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(text)) !== null) words.push({ text: match[0], start: match.index });
-  return words;
 }
 
 // In-place repair of a cursor session's placed words (issue #23). Between

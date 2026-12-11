@@ -38,16 +38,20 @@ _Avoid_: draft, provisional text
 The composer text present when a **dictation session** starts. Dictation never
 rewrites the baseline itself - the **live draft** is placed after it in a
 **linear session** and at the user's cursor in a **cursor session** - so the
-user's existing text is never lost, and cancel restores exactly it.
+user's existing text is never lost. Cancel restores exactly it only while the
+session was left alone; once the user edits (**keep filling**) or dictation
+stops (**stop-on-empty**), their text wins and cancel leaves it as-is.
 _Avoid_: prefix, original text, anchor
 
 **Final pass**:
 The definitive transcript that closes a **dictation session**, as distinct
-from the provisional **live draft**. In a **linear session** it is the text
-the user keeps (the draft is replaced in place); in a **cursor session** it
-replaces the placed block in place when that block is contiguous and occurs
-exactly once in the text, otherwise the placed words stay and an honest
-notice replaces the repair.
+from the provisional **live draft**. In an untouched **linear session** it is
+the text the user keeps (the draft is replaced in place). Otherwise - an
+edited session or a **cursor session** - it replaces the placed block in place
+when that block is contiguous and occurs exactly once in the text (an
+edited-linear session keeps its block locatable, so the splice survives);
+otherwise the placed words stay and an honest notice replaces the repair. A
+session that stopped writing delivers nothing.
 _Avoid_: cleanup pass, revision, commit
 
 **Linear session**:
@@ -62,25 +66,28 @@ redirected to the user's cursor mid-text (issue #20): dictation keeps writing
 at the cursor. At session end the **final pass** repairs the placed words in
 place when they form one contiguous block occurring exactly once in the text
 (the between-sessions gap fill); scattered placements stay as placed, with
-an honest notice. A click redirects inserts; only a change to the composer's
-text yields.
+an honest notice. A click redirects inserts; a change to the composer's text
+no longer stops dictation (issue #25) - it **keeps filling** at the cursor.
+Only clearing the box or switching sessions stops writing.
 _Avoid_: spatial mode, spatial session
 
-**Yield**:
-The point in a **dictation session** where the user takes over the composer's
-text - they type, delete, clear, send or switch sessions. A click does not
-yield: it redirects dictation **inserts** to the user's cursor. Dictation
-stops writing for the rest of the session (edits win: the user's text is kept
-and the **final pass** repair is skipped), while recording, the buffer and
-the final pass itself continue. At session end the words spoken beyond the
-**rendered draft** are **auto-appended** at the end of the user's text (the
-seam is computed from the transcripts, so a word or two near the seam may
-duplicate).
-_Avoid_: pause, stop, abort
+**Keep filling**:
+When the user edits the composer's text mid-**dictation session** - types or
+deletes - dictation does NOT stop: words keep appearing live at the user's
+cursor as they speak, and the edit is never undone or overwritten (dictation
+only ever adds). A click is not an edit: it redirects dictation **inserts** to
+the user's cursor. At session end the **final pass** repairs the **rendered
+draft** in place when it can - a typed tail keeps the placed block locatable,
+so the splice survives and the user's text is kept. Only clearing the box or
+switching sessions stops writing (see **stop-on-empty**).
+_Avoid_: yield, takeover, hand-off
 
-**Auto-append**:
-The delivery of words spoken after a **yield**, at **dictation session** end:
-they are appended to the end of the user's text, which the append never
-touches. The seam between the **rendered draft** and the **final pass** is
-computed from the transcripts, so a word or two near the seam may duplicate.
-_Avoid_: clipboard delivery, paste step
+**Stop-on-empty**:
+Clearing the composer mid-**dictation session** stops dictation writing for
+the rest of the session: an empty box is deliberate silence, and refilling it
+from the cursor would fight the user. A one-time notice fires; recording, the
+buffer and the **final pass** continue, but the **final pass** delivers nothing
+(the user's clear wins). Words resume in the next **dictation session**.
+Switching sessions likewise stops writing - dictation must never write into a
+different session's composer - with a one-time notice.
+_Avoid_: pause, abort, halt
