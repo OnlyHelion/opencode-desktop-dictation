@@ -21,6 +21,7 @@ import {
   type LiveSessionState,
   LIVE_TICK_MS,
   markDecoded,
+  placeCorrection,
   planDraftWrite,
   spokenAfter,
   tickDecision,
@@ -595,21 +596,31 @@ export default Plugin.define({
       // the user keeps is baseline + final - no seam between draft and final
       // (both are the same engine on the same recording, so the replacement
       // refines the draft rather than rewriting it). A CURSOR session (issue
-      // #20) cannot be repaired in place - the API has no delete, and setText
-      // would flatten the layout the user's cursor created - so the words
-      // stay exactly where they were placed and the notice is honest about
-      // the automatic corrections not happening. A non-live session keeps
-      // today's insert-at-cursor behavior exactly.
+      // #20) repairs in place when its words form ONE contiguous, uniquely
+      // locatable block (issue #23): the corrected final replaces just the
+      // block and the layout survives. Scattered placements cannot be
+      // located - the words stay where they were placed and the notice is
+      // honest about the automatic corrections not happening. A non-live
+      // session keeps today's insert-at-cursor behavior exactly.
       if (liveSession) {
         if (liveSession.state.linear) {
           liveSession.composer.setText(assembleDraft(liveSession.baseline, text));
           liveSession.composer.focus();
         } else {
-          notify({
-            title: "Dictation finished",
-            description:
-              "Your words stay where your cursor placed them; automatic corrections are off in cursor mode.",
-          });
+          const current = liveSession.composer.text();
+          const corrected = placeCorrection(current, liveSession.rendered, text);
+          if (corrected === undefined) {
+            notify({
+              title: "Dictation finished",
+              description:
+                "Your words stay where your cursor placed them; automatic corrections are off in cursor mode.",
+            });
+          } else if (corrected !== current) {
+            // Skip the write when the corrections changed nothing: setText
+            // would reset the cursor for no reason.
+            liveSession.composer.setText(corrected);
+            liveSession.composer.focus();
+          }
         }
       } else {
         composer.insert(text);

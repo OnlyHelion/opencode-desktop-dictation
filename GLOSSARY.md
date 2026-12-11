@@ -42,8 +42,9 @@ _Avoid_: prefix, original text, anchor
 The definitive transcript that closes a **dictation session**, as distinct
 from the provisional **live draft**. In a **linear session** it is the text
 the user keeps (the draft is replaced in place); in a **cursor session** it
-is not written - the placed words stay and an honest notice replaces the
-repair.
+replaces the placed block in place when that block is contiguous and occurs
+exactly once in the text, otherwise the placed words stay and an honest
+notice replaces the repair.
 _Avoid_: cleanup pass, revision, commit
 
 **Linear session**:
@@ -54,10 +55,12 @@ _Avoid_: normal mode, default mode
 
 **Cursor session**:
 A **dictation session** in which at least one **live draft** **insert** was
-redirected to the user's cursor mid-text (issue #20): the words stay where
-the cursor placed them, dictation keeps writing at the cursor, and the
-**final pass** does not rewrite them - an honest notice replaces the repair.
-A click redirects inserts; only a change to the composer's text yields.
+redirected to the user's cursor mid-text (issue #20): dictation keeps writing
+at the cursor. At session end the **final pass** repairs the placed words in
+place when they form one contiguous block occurring exactly once in the text
+(the between-sessions gap fill); scattered placements stay as placed, with
+an honest notice. A click redirects inserts; only a change to the composer's
+text yields.
 _Avoid_: spatial mode, spatial session
 
 **Yield**:

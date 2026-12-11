@@ -443,6 +443,30 @@ function wordsWithStart(text: string): Array<{ text: string; start: number }> {
   return words;
 }
 
+// In-place repair of a cursor session's placed words (issue #23). Between
+// sessions the user clicks a gap and dictates into it: the host advances the
+// cursor past every insert, so the session's words form ONE contiguous block
+// whose exact string is the temporal record. When that block occurs EXACTLY
+// ONCE in the composer text (the second scan starts at off+1, so substring
+// overlaps and a baseline collision both count as ambiguity), the corrected
+// final transcript replaces the block in place: the corrections apply, the
+// user's layout survives, and no "corrections are off" notice is needed.
+// undefined means the block is not uniquely locatable - scattered
+// mid-session clicks (the record's concatenation does not occur
+// contiguously), an ambiguous occurrence - and the caller keeps the words
+// plus the honest notice.
+export function placeCorrection(
+  current: string,
+  rendered: string,
+  final: string,
+): string | undefined {
+  if (rendered === "") return undefined;
+  const off = current.indexOf(rendered);
+  if (off < 0) return undefined;
+  if (current.indexOf(rendered, off + 1) !== -1) return undefined;
+  return current.slice(0, off) + final + current.slice(off + rendered.length);
+}
+
 // Downsample one tap block from the mic rate (44.1 or 48 kHz on most
 // machines) to 16 kHz. Linear interpolation is inaudibly different from a
 // proper resampler for speech, and keeps this dependency-free (the same
