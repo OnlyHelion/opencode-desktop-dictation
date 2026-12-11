@@ -36,6 +36,7 @@ import {
   transcribeUtterance,
 } from "./live-server.ts";
 import { plainEnter, plainEscape } from "./keys.ts";
+import { startComposerFollow, type ComposerFollow } from "./composer-follow.ts";
 import { type Recording, SOUND_LEVEL, record } from "./recorder.ts";
 import {
   downloadModel,
@@ -209,6 +210,11 @@ export default Plugin.define({
     let meter: ReturnType<typeof setInterval> | undefined;
     // The live-draft session, while one is running (live dictation on).
     let live: LiveSession | undefined;
+    // The composer follow-scroll for the live session (issue #29): keeps
+    // the newest words visible while the user watches, and stands down
+    // when they scroll elsewhere. Attached at session start, stopped at
+    // every teardown path (discard, finish's exits).
+    let follow: ComposerFollow | undefined;
     let liveTimer: ReturnType<typeof setInterval> | undefined;
     const [status, setStatus] = createSignal<Status>();
 
@@ -499,6 +505,13 @@ export default Plugin.define({
         session.rendered += decision.suffix;
         session.state.lastText = after;
         session.rejects = 0;
+        // Issue #29: poke the follow after a cleanly landed insert. The
+        // ResizeObserver on the editor is the primary trigger; this
+        // covers a replaced editor element (the observer went silent
+        // with it). reveal() coalesces into one rAF and measures at
+        // frame time, so a write the host has not rendered yet simply
+        // reveals nothing this frame.
+        follow?.reveal();
       } catch (err) {
         // Mid-session death (or a failed start landing on this tick): the
         // draft side is over for this session - one toast, the last good
@@ -523,12 +536,21 @@ export default Plugin.define({
       setStatus(undefined);
     };
 
+    // Issue #29: stop the follow now - no delivery write is pending.
+    const stopFollow = () => {
+      follow?.stop();
+      follow = undefined;
+    };
+
     const discard = () => {
       // Cancel (or window teardown): capture the live session before endLive
       // clears it, then stop everything now.
       const session = live;
       recording?.cancel();
       endLive();
+      // Issue #29: detach BEFORE the restore write below - the baseline
+      // restore must never trigger a follow chase.
+      stopFollow();
       // Cancel restores the composer to the baseline EXACTLY: an abandoned
       // dictation leaves no trace - no draft, no stray text (spec #7, story
       // 22). But ONLY while the session was left alone: no user edit and no
@@ -682,6 +704,12 @@ export default Plugin.define({
       startMeter(recording);
       if (liveSession) {
         live = liveSession;
+        // Issue #29: follow the live draft's words. The pin starts true
+        // per session (a fresh instance). A previous instance whose
+        // delivery detach is still pending is stopped first - stop() is
+        // per-instance, so a pending timeout can only stop its own.
+        follow?.stop();
+        follow = startComposerFollow();
         liveTimer = setInterval(() => liveTick(liveSession), LIVE_TICK_MS);
         // Warm the resident server so its model load overlaps the first
         // seconds of speech. Inside the idle window this returns instantly
@@ -717,6 +745,8 @@ export default Plugin.define({
         // Nothing to transcribe: the trim found no sample above the sound
         // gate, or the recording is too short for the engine to decode. This
         // is the no-speech case - the same toast as before the live path.
+        // Issue #29: no delivery write happened - stop the follow now.
+        stopFollow();
         notify({ title: "No speech detected" });
         return;
       }
@@ -724,6 +754,9 @@ export default Plugin.define({
       const session = ctx.sessions.current();
       if (!composer || !session) {
         await ctx.system.copy(text);
+        // Issue #29: the transcript went to the clipboard, not the
+        // composer - stop the follow now.
+        stopFollow();
         notify({ title: "No session open: transcript copied to clipboard" });
         return;
       }
@@ -741,6 +774,8 @@ export default Plugin.define({
           liveSession.stopped === "switch" ||
           session.key !== liveSession.sessionKey)
       ) {
+        // Issue #29: no delivery write happens - stop the follow now.
+        stopFollow();
         return;
       }
       // A non-empty prompt may hold mentions or attachments, so it is left for the user to send.
@@ -753,6 +788,8 @@ export default Plugin.define({
             model: { id: model.modelID, providerID: model.providerID, variant: model.variant },
           });
         await client.session.prompt({ sessionID: session.id, text });
+        // Issue #29: the send settled; the composer write path is done.
+        stopFollow();
         return;
       }
       // Where the final text lands (issue #25, extended for issue #19). An
@@ -822,6 +859,18 @@ export default Plugin.define({
             liveSession.composer.focus();
           }
         }
+        // Issue #29: keep the follow attached THROUGH the delivery write -
+        // it is a queued store write the host renders asynchronously, so
+        // detach one macrotask later and let the settle reveal land (the
+        // final transcript's end becomes visible). Best-effort: if the
+        // host renders later than the macrotask, the delivery reveal is
+        // skipped - a documented residual; the next session re-attaches a
+        // fresh instance. The handle is captured so a session started in
+        // the meantime is never stopped by this timeout (stop() is
+        // per-instance).
+        const handle = follow;
+        follow = undefined;
+        setTimeout(() => handle?.stop(), 0);
       } else {
         composer.insert(text);
         composer.focus();
