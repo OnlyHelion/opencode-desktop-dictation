@@ -363,26 +363,74 @@ export function insertOutcome(before: string, after: string, suffix: string): In
 //
 // spokenAfter(rendered, final) is the portion of the FINAL transcript beyond
 // the rendered draft (what the composer showed before the takeover): the raw
-// fast path when the final simply extends the rendered text, otherwise a
-// word-level longest-common-prefix on significant characters (sigOf) - the
-// appended tail is the final's raw words from the first differing word. The
-// raw fast path also covers mid-word continuation (the rendered last word is
-// a partial word the final completes): the slice continues the word in place.
-// A revised or rephrased word therefore appends with its revision (the
-// accepted seam caveat: in rare cases a word or two near the seam may
-// duplicate); an empty rendered draft appends the whole final. "" means
-// nothing new.
+// fast paths when the final simply extends the rendered text, otherwise a
+// word-level seam anchored on the rendered draft's END (issue #22). The
+// seam is the longest common subsequence of words on significant characters
+// (sigOf): the appended tail starts after the LAST rendered word that the
+// final still holds. Anchoring on the end - not a longest-common-PREFIX from
+// the start - is what keeps a single early revision from dumping the whole
+// tail: retest 3 saw "gonna" -> "going to" in the final decode append
+// everything from that word on, most of it already on screen ("it all just
+// got doubled up"). Punctuation-only words carry an empty sig and never
+// anchor the seam; a word the final revised appends with its revision (the
+// accepted caveat: a word or two near the seam may duplicate); a rephrase
+// with nothing in common appends the whole final. The raw fast path also
+// covers mid-word continuation (the rendered last word is a partial word the
+// final completes): the slice continues the word in place. "" means nothing
+// new.
 export function spokenAfter(rendered: string, final: string): string {
   if (rendered.trim() === "") return final;
   if (final.startsWith(rendered)) return final.slice(rendered.length);
   const renderedWords = wordsWithStart(rendered);
   const finalWords = wordsWithStart(final);
-  const limit = Math.min(renderedWords.length, finalWords.length);
-  let aligned = 0;
-  while (aligned < limit && sigOf(renderedWords[aligned].text) === sigOf(finalWords[aligned].text))
-    aligned += 1;
-  if (aligned === finalWords.length) return "";
-  return final.slice(finalWords[aligned].start);
+  const seam = seamWord(renderedWords, finalWords);
+  if (seam === -1) return final;
+  if (seam >= finalWords.length) return "";
+  return final.slice(finalWords[seam].start);
+}
+
+// The index in finalWords of the first word AFTER the last matched rendered
+// word, or -1 when no rendered word matches the final at all. Longest common
+// subsequence over significant-character norms: the rendered words sit in the
+// final in speech order (growth-only), so the LCS is the alignment the seam
+// needs. Punctuation-only words (empty norm) never match - they carry no
+// speech and must not anchor anything.
+function seamWord(
+  renderedWords: Array<{ text: string }>,
+  finalWords: Array<{ text: string }>,
+): number {
+  const n = renderedWords.length;
+  const m = finalWords.length;
+  const rNorm = renderedWords.map((word) => sigOf(word.text));
+  const fNorm = finalWords.map((word) => sigOf(word.text));
+  // LCS length table, walked from the bottom-right up.
+  const lcs: number[] = new Array((n + 1) * (m + 1)).fill(0);
+  const at = (row: number, col: number) => row * (m + 1) + col;
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      lcs[at(i, j)] =
+        rNorm[i] !== "" && rNorm[i] === fNorm[j]
+          ? lcs[at(i + 1, j + 1)] + 1
+          : Math.max(lcs[at(i + 1, j)], lcs[at(i, j + 1)]);
+    }
+  }
+  // Walk the table from the top-left: a match advances both (remembering the
+  // seam), otherwise step toward the larger neighbor.
+  let i = 0;
+  let j = 0;
+  let seam = -1;
+  while (i < n && j < m) {
+    if (rNorm[i] !== "" && rNorm[i] === fNorm[j]) {
+      seam = j + 1;
+      i += 1;
+      j += 1;
+    } else if (lcs[at(i + 1, j)] >= lcs[at(i, j + 1)]) {
+      i += 1;
+    } else {
+      j += 1;
+    }
+  }
+  return seam;
 }
 
 // The whitespace-separated words of text with their raw start offsets: the
