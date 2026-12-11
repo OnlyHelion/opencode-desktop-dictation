@@ -368,21 +368,26 @@ export default Plugin.define({
       endLive();
       // Cancel restores the composer to the baseline EXACTLY: an abandoned
       // dictation leaves no trace - no draft, no stray text (spec #7, story
-      // 22). While the session has not yielded, the composer holds only the
-      // baseline plus dictation words (clicks redirect inserts but never
-      // change text; any typing/deleting/clearing yields), so setText
-      // (baseline) erases exactly them - safe in both layouts (issue #20:
-      // the words may sit mid-text). Once yielded, the user's text wins and
-      // the composer is left as-is (edits win, issue #17). The restore runs
-      // AFTER endLive set done, so an in-flight decode can never write after
-      // it (runUtterance checks done before writing). A cancelled session
-      // toasts nothing. Best effort: at window teardown the composer handle
-      // may be gone, and a failed restore must never break the discard path.
+      // 22). While the session has not yielded AND the composer still holds
+      // what dictation last saw, it contains only the baseline plus dictation
+      // words (clicks redirect inserts but never change text; typing/
+      // deleting yields at the next tick), so setText(baseline) erases
+      // exactly them - safe in both layouts (issue #20: the words may sit
+      // mid-text). The lastText comparison closes the window a tick cannot:
+      // the user may have typed or deleted since the last tick without a tick
+      // seeing it yet - then their text wins and the composer is left as-is
+      // (edits win, issue #17). Once yielded, the same: the composer is left
+      // as-is. The restore runs AFTER endLive set done, so an in-flight
+      // decode can never write after it (runUtterance checks done before
+      // writing). A cancelled session toasts nothing. Best effort: at window
+      // teardown the composer handle may be gone, and a failed restore must
+      // never break the discard path.
       if (session !== undefined && !session.yielded) {
         try {
+          const current = session.composer.text();
           // Skip the write when nothing was placed: setText would reset the
           // cursor for no reason.
-          if (session.composer.text() !== session.baseline) {
+          if (current !== session.baseline && current === session.state.lastText) {
             session.composer.setText(session.baseline);
           }
         } catch {
