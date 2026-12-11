@@ -29,8 +29,13 @@ Learned on Desktop 2.4.5.
 - The Desktop bundle is
   `%LOCALAPPDATA%\Programs\ai.opencode.desktop\resources\app.asar`. Search it with
   `rg -ao "<pattern>.{0,200}" <path>`. The CSS selectors use `data-component=<name>`.
-- Settings-dialog rules found there, and how the code works around them:
-  - `select-v2-root` and `button-v2` get `width: fit-content`.
-  - `Button` drops an inline `style` but merges `class`. That's why
-    `src/settings-page.tsx` injects a stylesheet with `!important`.
-  - `[data-component=settings-row][data-align=start]` pins a row's title to the top.
+- The bundle embeds the host's UNMINIFIED Solid.js source (readable,
+  `\r\n`-escaped): component behaviour can be read directly, not inferred
+  from minified output (verified on Desktop 2.4.5). The plugin-facing API
+  surface is `node_modules/@opencode/plugin/dist/gui/host-apis.d.ts`.
+- The settings page REPLICATES the host's settings markup (class names and
+  `data-component` attributes; see `src/settings-page.tsx`) instead of
+  overriding its CSS - the stylesheet-injection precedent was removed with
+  the whisper-era port (fea223f). There is no element-level DOM access in
+  `src`: the plugin touches the host UI only through the plugin API and
+  window-level key listeners (`src/gui.tsx`).
