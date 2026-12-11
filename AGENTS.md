@@ -55,7 +55,7 @@ When something fails in Desktop (a toast, no transcript, a layout bug), read
 
 ### Issue tracker
 
-GitHub Issues on `OnlyHelion/opencode-voice-dictation` (the project's own repo; migrated from the fork 2026-12-10, spec = issue #1). `origin` is the new repo, but bare `gh` here still resolves to the old fork, so always pass `--repo OnlyHelion/opencode-voice-dictation` explicitly. See `docs/agents/issue-tracker.md`. Active work: read `docs/ledgers/parakeet-backend.md`.
+GitHub Issues on `OnlyHelion/opencode-voice-dictation` (the project's own repo; migrated from the fork 2026-12-10, spec = issue #1). `origin` is the new repo, but bare `gh` here still resolves to the old fork, so always pass `--repo OnlyHelion/opencode-voice-dictation` explicitly. See `docs/agents/issue-tracker.md`. Active work: v0.6.1 - issue #28 (live words stop mid-session; tick-decision diagnostics shipped in v0.6.0, renderer.log is the evidence); context: `docs/ledgers/live-dictation-remake.md` (released 2026-12-11).
 
 ### Triage labels
 
