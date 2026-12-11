@@ -77,7 +77,7 @@ composer every couple of seconds, and the final pass after you stop refines it.
 - **The draft only grows.** Words already placed are never rewritten mid-session - the engine's
   later corrections wait for the final pass. When you stop, the final pass replaces the draft in
   place, or repairs the placed words in place when they form one block; if your edits broke or
-  scattered that block, the words stay where they were placed and a notice says so.
+  scattered that block, the words stay exactly where they were placed.
 - **Your edits win.** Type or delete mid-dictation and the words keep flowing at your cursor;
   nothing you wrote is ever undone. Clearing the box ends the whole session on the spot (an empty
   box is deliberate silence); switching chat sessions stops the writing, and a notice says which

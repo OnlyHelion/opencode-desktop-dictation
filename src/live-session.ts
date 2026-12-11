@@ -561,11 +561,11 @@ function alignWords(rNorm: string[], fNorm: string[]): WordAlignment {
 // ONCE in the composer text (the second scan starts at off+1, so substring
 // overlaps and a baseline collision both count as ambiguity), the corrected
 // final transcript replaces the block in place: the corrections apply, the
-// user's layout survives, and no "corrections are off" notice is needed.
-// undefined means the block is not uniquely locatable - scattered
-// mid-session clicks (the record's concatenation does not occur
-// contiguously), an ambiguous occurrence - and the caller keeps the words
-// plus the honest notice.
+// user's layout survives, and nothing else happens. undefined means the block
+// is not uniquely locatable - scattered mid-session clicks (the record's
+// concatenation does not occur contiguously), an ambiguous occurrence - and
+// the caller keeps the words exactly as placed, silently (the "Dictation
+// finished" notice was removed by user decision).
 export function placeCorrection(
   current: string,
   rendered: string,

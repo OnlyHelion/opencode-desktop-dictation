@@ -676,8 +676,9 @@ export default Plugin.define({
       // (issue #20) whose words form ONE contiguous, uniquely locatable block
       // (issue #23), or a race - repairs in place when it can. Scattered
       // placements or a block broken by an edit inside it cannot be located:
-      // the words stay where they were placed and the notice is honest about
-      // the automatic corrections not happening. A non-live session keeps
+      // the words stay exactly where they were placed, SILENTLY (user
+      // decision: the "Dictation finished" notice was removed - the words are
+      // visible and the skip needs no toast). A non-live session keeps
       // today's insert-at-cursor behavior exactly.
       if (liveSession) {
         const edited =
@@ -688,13 +689,7 @@ export default Plugin.define({
         } else {
           const current = liveSession.composer.text();
           const corrected = placeCorrection(current, liveSession.rendered, text);
-          if (corrected === undefined) {
-            notify({
-              title: "Dictation finished",
-              description:
-                "Your words stay where your cursor placed them; automatic corrections are off in cursor mode.",
-            });
-          } else if (corrected !== current) {
+          if (corrected !== undefined && corrected !== current) {
             // Skip the write when the corrections changed nothing: setText
             // would reset the cursor for no reason.
             liveSession.composer.setText(corrected);

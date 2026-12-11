@@ -50,7 +50,7 @@ the text the user keeps (the draft is replaced in place). Otherwise - an
 edited session or a **cursor session** - it replaces the placed block in place
 when that block is contiguous and occurs exactly once in the text (an
 edited-linear session keeps its block locatable, so the splice survives);
-otherwise the placed words stay and an honest notice replaces the repair. A
+otherwise the placed words stay exactly where they were, silently. A
 session that stopped writing delivers nothing.
 _Avoid_: cleanup pass, revision, commit
 
@@ -65,8 +65,8 @@ A **dictation session** in which at least one **live draft** **insert** was
 redirected to the user's cursor mid-text (issue #20): dictation keeps writing
 at the cursor. At session end the **final pass** repairs the placed words in
 place when they form one contiguous block occurring exactly once in the text
-(the between-sessions gap fill); scattered placements stay as placed, with
-an honest notice. A click redirects inserts; a change to the composer's text
+(the between-sessions gap fill); scattered placements stay as placed,
+silently. A click redirects inserts; a change to the composer's text
 no longer stops dictation (issue #25) - it **keeps filling** at the cursor.
 Only clearing the box or switching sessions stops writing.
 _Avoid_: spatial mode, spatial session
