@@ -203,6 +203,20 @@ export default Plugin.define({
       toast = ctx.toast.show(options);
     };
 
+    // Issue #26/#27: clearing the box ends the ENTIRE session - the clear is
+    // a deliberate stop signal. One teardown path for both detectors: the
+    // meter (issue #27, ~100 ms - the primary detector, so the stop is
+    // immediate) and the decode tick (backstop). Sets the stop reason FIRST
+    // so discard()'s baseline restore is skipped (the cleared box stays as
+    // the user left it), fires the one-time notice, then tears everything
+    // down: recording cancelled, meter off, no final pass (the stop guard
+    // would have delivered nothing anyway).
+    const stopForClear = (session: LiveSession) => {
+      session.stopped = "empty";
+      notify({ title: STOP_EMPTY_NOTICE });
+      discard();
+    };
+
     const startMeter = (current: Recording) => {
       const started = Date.now();
       let lastSound = 0;
@@ -210,6 +224,22 @@ export default Plugin.define({
         const now = Date.now();
         if (now - started >= MAX_SECONDS * 1000) {
           void toggle();
+          return;
+        }
+        // Issue #27: watch the composer between decode ticks so a clear stops
+        // the session immediately instead of up to LIVE_TICK_MS (2 s) later.
+        // Same pure check as the tick's backstop; the session-identity guard
+        // mirrors runUtterance (a switched-away composer must not be read as
+        // "cleared" - the switch guard there owns that case).
+        const session = live;
+        if (
+          session !== undefined &&
+          session.stopped === undefined &&
+          ctx.sessions.current()?.key === session.sessionKey &&
+          textObservation(session.rendered, session.state.lastText, session.composer.text())
+            .kind === "stop-empty"
+        ) {
+          stopForClear(session);
           return;
         }
         if (current.level() > SOUND_LEVEL) lastSound = now;
@@ -355,15 +385,10 @@ export default Plugin.define({
         const current = session.composer.text();
         const observation = textObservation(session.rendered, session.state.lastText, current);
         if (observation.kind === "stop-empty") {
-          // Issue #26: clearing the box ends the ENTIRE session - the clear
-          // is a deliberate stop signal, so recording is cancelled, the
-          // meter goes off and there is no final pass (the stop guard would
-          // have delivered nothing anyway). discard()'s restore is guarded
-          // by `stopped`, set here first, so the cleared box stays as the
-          // user left it. The notice fires before the teardown.
-          session.stopped = "empty";
-          notify({ title: STOP_EMPTY_NOTICE });
-          discard();
+          // Issue #26/#27: the meter is the primary clear detector (it stops
+          // the session within ~100 ms); this tick branch is the backstop for
+          // a clear that happens while no meter beat lands (e.g. mid-decode).
+          stopForClear(session);
           return;
         }
         if (observation.kind === "edited") session.userEdited = true;
