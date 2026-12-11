@@ -680,6 +680,19 @@ async function startNewSlot(): Promise<StartResult> {
   }
 }
 
+// Waits out an in-progress start rather than failing spuriously: the first
+// tick can fire before the warm-up finishes, and a session shorter than the
+// warm-up can stop before the server is ready. Undefined means no start is
+// in progress; a rejected start resolves to { ok: false } - startNewSlot
+// quotes its failures itself, so the rejection is the backstop both callers
+// already carried (the tick quotes the failure, the final pass ignores the
+// result and falls back to the CLI).
+function awaitInflightStart(): Promise<StartResult | undefined> {
+  const inflight = starting;
+  if (inflight === undefined) return Promise.resolve(undefined);
+  return inflight.catch(() => ({ ok: false }) as StartResult);
+}
+
 // One whole-buffer utterance on the session's connection: send the frame
 // (split into 10240-byte pieces), await the one JSON reply, return its text.
 // Throws readable errors; any failure poisons the session and kills the slot
@@ -697,12 +710,11 @@ export async function transcribeUtterance(input: {
     throw new Error(startFailure ?? "Live dictation server failed earlier in this session");
   // The first tick can fire before the warm-up finishes; wait for an
   // in-progress start rather than failing spuriously.
-  const inflight = starting;
-  if (inflight !== undefined) {
-    const result = await inflight.catch(() => ({ ok: false }) as StartResult);
-    if (!result.ok)
-      throw new Error(result.reason ?? startFailure ?? "Live dictation server is not running");
-  }
+  const inflightResult = await awaitInflightStart();
+  if (inflightResult !== undefined && !inflightResult.ok)
+    throw new Error(
+      inflightResult.reason ?? startFailure ?? "Live dictation server is not running",
+    );
   const current = slot;
   if (current === undefined || current.dead) {
     // The session's live path is over - the server died mid-session (or
@@ -768,9 +780,10 @@ function wavToFloatSamples(wav: Uint8Array): Float32Array {
 async function rideResidentServer(wav: Uint8Array): Promise<string | undefined> {
   // Wait out an in-progress start rather than failing spuriously: a session
   // shorter than the warm-up can stop before the server is ready (the same
-  // wait the ticks do).
-  const inflight = starting;
-  if (inflight !== undefined) await inflight.catch(() => undefined);
+  // wait the ticks do). The result is not inspected here: a failed start
+  // lands on the slot check below, which sends the final pass to the CLI
+  // fallback.
+  await awaitInflightStart();
   const current = slot;
   if (current === undefined || current.dead) return undefined;
   // Drain an in-flight tick decode so the final utterance never collides with

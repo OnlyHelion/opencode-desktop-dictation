@@ -113,8 +113,8 @@ export function assembleDraft(baseline: string, draft: string): string {
 // machines) to 16 kHz. Linear interpolation is inaudibly different from a
 // proper resampler for speech, and keeps this dependency-free (the same
 // approach the whisper-era chunks module used). The growing buffer holds
-// 16 kHz samples: ~19 MB at the 10-minute cap, versus ~115 MB at the mic
-// rate.
+// 16 kHz f32 samples (4 bytes each): ~19 MB at the 5-minute cap, versus
+// ~53-58 MB at the mic rate.
 export function downsample(input: Float32Array, fromRate: number): Float32Array {
   const output = new Float32Array(Math.max(0, Math.floor((input.length * SAMPLE_RATE) / fromRate)));
   const ratio = fromRate / SAMPLE_RATE;
