@@ -20,13 +20,13 @@ import { assertWav, HEADER_BYTES } from "./wav.ts";
 // The values that matter are only read in the main process, where `process` exists.
 const proc: NodeJS.Process | undefined = typeof process === "undefined" ? undefined : process;
 
-// Decode timeout for one final pass. The spike measured ~25-30 s worst case for
-// the 600 s recording cap on CPU (RTF ~0.04), so 120 s is generous headroom.
+// Decode timeout for one final pass. The 5-min (300 s) cap decodes in ~17 s on
+// CPU (RTF rises with length), so 120 s is generous headroom.
 const TIMEOUT_MS = 120_000;
 
 // Tar extraction gets its own timeout: the 120 s above bounds one decode pass,
 // while unpacking the ~487 MB model tarball is disk-bound and a slow disk can
-// legitimately take much longer. 600 s matches the recording cap.
+// legitimately take much longer (10 min, independent of the recording cap).
 const EXTRACTION_TIMEOUT_MS = 600_000;
 
 // Install dirs under the local app data, deliberately NOT the legacy whisper

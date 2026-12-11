@@ -1,5 +1,8 @@
 export const SAMPLE_RATE = 16000;
-export const MAX_SECONDS = 600;
+// Recording cap: 5 min, under the engine's ~400 s decodable ceiling (Parakeet
+// crashes past it - onnxruntime self_attn shape error), with margin for meter
+// overshoot; decode time and memory also grow with length.
+export const MAX_SECONDS = 300;
 export const HEADER_BYTES = 44;
 // Slack for decoder padding past the recording limit.
 const MAX_BYTES = HEADER_BYTES + (MAX_SECONDS + 10) * SAMPLE_RATE * 2;
