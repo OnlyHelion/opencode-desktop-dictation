@@ -23,6 +23,64 @@ export function assertWav(bytes: Uint8Array) {
   if (!valid) throw new Error("Invalid WAV");
 }
 
+export interface TrimResult {
+  wav: Uint8Array;
+  keptSamples: number;
+  totalSamples: number;
+}
+
+// Trims trailing silence: cuts everything after the last sample above
+// `threshold` (normalized 0-1 amplitude), keeping `padSamples` samples of
+// audio past it so a soft word ending is never cut. Parakeet decodes silence
+// cleanly, so this is not a hallucination guard (the reason the whisper-era
+// trim was dropped): it keeps the final decode proportional to real speech,
+// since decode time scales with audio length. Returns undefined when the WAV
+// holds no sample above the threshold: there is nothing to transcribe (the
+// caller shows the "No speech detected" toast). The input must have passed
+// assertWav; the result is a fresh buffer that also passes assertWav.
+export function trimTrailingSilence(
+  wav: Uint8Array,
+  threshold: number,
+  padSamples: number,
+): TrimResult | undefined {
+  const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+  const ascii = (offset: number) => String.fromCharCode(...wav.subarray(offset, offset + 4));
+  // Scan chunks so an inserted chunk cannot desynchronize the data lookup,
+  // even though encodeWav writes one canonical 44-byte header.
+  let dataChunk = -1;
+  let dataOffset = -1;
+  let dataSize = 0;
+  for (let i = 12; i + 8 <= wav.length;) {
+    const id = ascii(i);
+    const size = view.getUint32(i + 4, true);
+    if (id === "data") {
+      dataChunk = i;
+      dataOffset = i + 8;
+      dataSize = size;
+    }
+    i += 8 + size + (size % 2);
+  }
+  if (dataChunk < 0) return undefined;
+  const limit = Math.min(dataOffset + dataSize, wav.length);
+  const totalSamples = Math.floor((limit - dataOffset) / 2);
+  let lastLoud = -1;
+  for (let p = limit - 2; p >= dataOffset; p -= 2) {
+    if (Math.abs(view.getInt16(p, true)) / 32768 > threshold) {
+      lastLoud = p + 2;
+      break;
+    }
+  }
+  if (lastLoud < 0) return undefined;
+  const end = Math.min(lastLoud + padSamples * 2, limit);
+  const out = new Uint8Array(dataOffset + (end - dataOffset));
+  out.set(wav.subarray(0, dataOffset));
+  out.set(wav.subarray(dataOffset, end), dataOffset);
+  const outView = new DataView(out.buffer);
+  outView.setUint32(4, out.length - 8, true);
+  outView.setUint32(dataChunk + 4, end - dataOffset, true);
+  return { wav: out, keptSamples: Math.floor((end - dataOffset) / 2), totalSamples };
+}
+
 // 16-bit PCM mono WAV, the input the dictation engine expects.
 export function encodeWav(samples: Float32Array, sampleRate = SAMPLE_RATE): Uint8Array {
   const bytes = new Uint8Array(44 + samples.length * 2);

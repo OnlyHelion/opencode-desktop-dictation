@@ -23,7 +23,12 @@ import {
   tickDecision,
   toUtteranceBytes,
 } from "./live-session.ts";
-import { startLiveServer, stopLiveServer, transcribeUtterance } from "./live-server.ts";
+import {
+  startLiveServer,
+  stopLiveServer,
+  transcribeFinal,
+  transcribeUtterance,
+} from "./live-server.ts";
 import { type Recording, SOUND_LEVEL, record } from "./recorder.ts";
 import {
   downloadModel,
@@ -31,9 +36,7 @@ import {
   findEngine,
   findModelBundle,
   modelSize,
-  parakeetThreads,
   runtimeSize,
-  transcribe,
 } from "./parakeet.ts";
 import { SettingsView } from "./settings-page.tsx";
 import { DEFAULT_SETTINGS, Settings, resolveInputDeviceId } from "./settings.ts";
@@ -164,11 +167,12 @@ export default Plugin.define({
     };
 
     // Stop the live draft: the tick timer stops and any in-flight decode is
-    // forbidden to write to the composer afterwards (session.done). The
-    // resident server stops with the session (ticket #8 minimal lifecycle:
-    // nothing orphaned on the normal path). Fire-and-forget - the final pass
-    // runs on the CLI path regardless, and with no slot the main side no-ops.
-    const endLive = () => {
+    // forbidden to write to the composer afterwards (session.done).
+    // `keepServer` leaves the resident server running: finish() rides it for
+    // the final decode and stops it once that settles (ticket #9); discard()
+    // (cancel, window teardown) stops it now. Fire-and-forget - with no slot
+    // the main side no-ops.
+    const endLive = (keepServer = false) => {
       if (liveTimer !== undefined) {
         clearInterval(liveTimer);
         liveTimer = undefined;
@@ -176,7 +180,7 @@ export default Plugin.define({
       const session = live;
       live = undefined;
       if (session) session.done = true;
-      void engine.stopLiveServer().catch(() => {});
+      if (!keepServer) void engine.stopLiveServer().catch(() => {});
     };
 
     // One live-draft tick: re-decode the whole buffer when there is new speech
@@ -347,20 +351,30 @@ export default Plugin.define({
 
     const finish = async (current: Recording) => {
       // End the live draft first: the tick timer stops and any in-flight decode
-      // is forbidden to write to the composer afterwards. The final pass below
-      // is unchanged (ticket #8): the CLI still delivers the transcript.
-      endLive();
+      // is forbidden to write to the composer afterwards. The resident server
+      // stays alive through the final decode - it rides the decode when it can
+      // (ticket #9) - and stops only once the decode settles below.
+      const liveSession = live;
+      endLive(true);
       endRecording();
       setStatus({ kind: "transcribing" });
       let text: string;
       try {
+        // The final pass: trim trailing silence, ride the resident server when
+        // it is alive, fall back to the one-shot CLI spawn otherwise (see
+        // transcribeFinal). Empty text means nothing to transcribe.
         text = await engine.transcribe({ wav: await current.stop() });
       } finally {
         setStatus(undefined);
+        // The final decode has settled: the server can go. Fire-and-forget -
+        // with no slot (live off, start failed, or the ride fell back to the
+        // CLI) the main side no-ops, so nothing is orphaned on any path.
+        void engine.stopLiveServer().catch(() => {});
       }
       if (!text) {
-        // The final pass heard nothing: digital silence decodes to empty text
-        // (verified against the engine), so this is the no-speech case.
+        // Nothing to transcribe: the trim found no sample above the sound
+        // gate, or the recording is too short for the engine to decode. This
+        // is the no-speech case - the same toast as before the live path.
         notify({ title: "No speech detected" });
         return;
       }
@@ -383,8 +397,19 @@ export default Plugin.define({
         await client.session.prompt({ sessionID: session.id, text });
         return;
       }
-      composer.insert(text);
-      composer.focus();
+      // Where the final text lands. A LIVE session replaces its draft in
+      // place: the composer held baseline + draft while dictating, and what
+      // the user keeps is baseline + final - no seam between draft and final
+      // (both are the same engine on the same recording, so the replacement
+      // refines the draft rather than rewriting it). A non-live session keeps
+      // today's insert-at-cursor behavior exactly.
+      if (liveSession) {
+        liveSession.composer.setText(assembleDraft(liveSession.baseline, text));
+        liveSession.composer.focus();
+      } else {
+        composer.insert(text);
+        composer.focus();
+      }
     };
 
     const toggle = async (hold = false) => {
@@ -571,15 +596,14 @@ export default Plugin.define({
         await pendingModel;
       },
 
-      // The final pass. The window's ready() gates on presence, so the
-      // missing-install case is a backstop with a readable message.
-      transcribe: async ({ wav }) => {
-        const binary = findEngine();
-        const model = findModelBundle();
-        if (binary === undefined || model === undefined)
-          throw new Error("Dictation engine or speech model missing");
-        return transcribe(wav, { binary, model, threads: parakeetThreads() });
-      },
+      // The final pass (ticket #9): trim trailing silence, ride the resident
+      // server when it is alive (a sub-second decode, not a cold CLI load),
+      // and fall back to the one-shot CLI spawn whenever the server is
+      // unavailable. The window's ready() gates on presence, so the
+      // missing-install case is a backstop with a readable message. Empty
+      // text means nothing to transcribe: the window shows the "No speech
+      // detected" toast.
+      transcribe: async ({ wav }) => transcribeFinal(wav),
 
       // The live draft. start/stop never throw (a live hiccup must not break
       // dictation); an utterance failure throws a readable error the window
