@@ -158,10 +158,19 @@ test("reveal: pinned + bottom anchor sticks to the content bottom", () => {
   assert.equal(followReveal("pinned", { kind: "bottom" }, { ...VIEW, scrollTop: 320 }), 0);
 });
 
-test("reveal: pinned + none anchor (focused, no usable caret) never scrolls", () => {
-  // The paste handler's guards return without scrolling in the same
-  // shape (non-collapsed selection, caret outside the editor).
-  assert.equal(followReveal("pinned", { kind: "none" }, VIEW), 0);
+test("reveal: pinned + none anchor (focused, caret unusable) bottom-sticks", () => {
+  // Issue #29 hand-check evidence: during programmatic dictation writes
+  // the host forces the caret to the end of the content
+  // (renderComposerEditor) and the caret rect at that boundary is
+  // unusable, so every reveal resolved none while the text overflowed.
+  // None falls back to bottom-stick - dictation words land at the end
+  // anyway. (The paste handler's give-up shape is right for a paste,
+  // wrong for dictation-follow - see the case comment in followReveal.)
+  assert.equal(followReveal("pinned", { kind: "none" }, VIEW), 320);
+  // Already at the bottom: no write.
+  assert.equal(followReveal("pinned", { kind: "none" }, { ...VIEW, scrollTop: 320 }), 0);
+  // The pin still gates everything: unpinned + none never scrolls.
+  assert.equal(followReveal("unpinned", { kind: "none" }, VIEW), 0);
 });
 
 test("the session lifecycle: pinned start, user-away unpin, bottom re-pin", () => {

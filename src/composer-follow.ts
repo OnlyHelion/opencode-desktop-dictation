@@ -61,12 +61,16 @@ export type FollowPin = "pinned" | "unpinned";
 
 export type ScrollSignal = "self" | "user";
 
-// The reveal anchor: the host's caret when the editor is focused (the
-// paste pattern's anchor), the text bottom when it is not (words landing
-// mid-text in a cursor session while unfocused: bottom-stick is the
-// accepted default - do not over-engineer), or "none" when a focused
-// editor has no usable caret (e.g. a non-collapsed selection) - the
-// paste handler's guards behave the same way there.
+// The reveal anchor: the host's caret when the editor is focused and the
+// caret is usable (the paste pattern's anchor), the text bottom when it
+// is not (words landing mid-text in a cursor session while unfocused:
+// bottom-stick is the accepted default - do not over-engineer), or
+// "none" when a focused editor has no usable caret - the
+// programmatic-write case (the host forces the caret to the end after
+// every store-driven render, and the caret rect there is unusable; see
+// the issue #29 field evidence in followReveal). followReveal
+// bottom-sticks "none"; the paste handler's give-up shape is right for
+// a paste (the user can scroll manually) but wrong for dictation-follow.
 export type RevealAnchor =
   | { kind: "caret"; top: number; bottom: number; height: number }
   | { kind: "bottom" }
@@ -133,9 +137,10 @@ export function bottomRevealDelta(
 
 // Pure decision: the whole reveal. Unpinned -> no-op (the user is
 // reading elsewhere; fighting them would be worse than the static view).
-// Pinned -> the anchor's delta: caret math while the editor is focused,
-// bottom-stick otherwise, "none" (focused but no usable caret) never
-// scrolls.
+// Pinned -> the anchor's delta: caret math while the editor is focused
+// with a usable caret, bottom-stick otherwise. "none" (focused but no
+// usable caret) falls back to bottom-stick - see the case comment for
+// the issue #29 field evidence.
 export function followReveal(
   pin: FollowPin,
   anchor: RevealAnchor,
@@ -150,7 +155,23 @@ export function followReveal(
   if (pin === "unpinned") return 0;
   switch (anchor.kind) {
     case "none":
-      return 0;
+      // Focused but no usable caret = the programmatic-write case. Issue
+      // #29 field evidence (renderer.log run 20261211T220110, two failed
+      // hand-checks): after EVERY store-driven render the host forces the
+      // caret to the end of the content (renderComposerEditor does
+      // range.selectNodeContents(editor) + collapse(false) + addRange),
+      // and at that end boundary the caret rect is systematically
+      // unusable - every reveal of the session logged anchor=none delta=0
+      // while the text overflowed the 180px cap. Bottom-stick instead:
+      // (a) a working caret at the forced end would point at the end
+      // anyway = bottom-stick; (b) user typing does NOT trigger a host
+      // render, so the caret there is valid and measured - the caret
+      // case keeps the paste math (and the browser's native caret
+      // reveal already scrolls for typing); (c) dictation words land at
+      // the end, so bottom-stick is where they surface. The paste
+      // handler's give-up shape is right for a paste (the user can
+      // scroll manually) but wrong for dictation-follow - it IS the bug.
+      return bottomRevealDelta(view.scrollTop, view.scrollHeight, view.clientHeight);
     case "bottom":
       return bottomRevealDelta(view.scrollTop, view.scrollHeight, view.clientHeight);
     case "caret":
@@ -222,7 +243,8 @@ function describeElement(el: HTMLElement | null): string {
 
 // The reveal anchor for the current editor state: focused -> the host's
 // caret (paste-pattern guards verbatim); unfocused -> bottom-stick;
-// focused but no usable caret -> none.
+// focused but no usable caret -> none (the programmatic-write case -
+// followReveal bottom-sticks it; see the case comment there).
 function resolveAnchor(editor: HTMLElement): RevealAnchor {
   if (document.activeElement === editor) {
     const selection = window.getSelection();
