@@ -4,11 +4,12 @@
 // [u32 LE sample rate][u32 LE payload BYTE count][f32 samples in -1..1],
 // ONE JSON reply per utterance on ONE connection, text "Done" to close.
 //
-// Lifecycle for ticket #8 (minimal): the server is spawned at dictation-
-// session start, one connection serves the session's whole-buffer utterances,
-// and it is stopped when the session ends - nothing orphaned on the normal
-// path. Residency, idle auto-stop, orphan-proofing (a killed window) and
-// degradation polish are ticket #10; the slot/kill structure below is the
+// Lifecycle: the server is spawned at dictation-session start, one connection
+// serves the session's whole-buffer utterances, and the final pass (ticket
+// #9) rides it too - the window stops the server only once the final decode
+// settles, so the post-stop wait is a sub-second decode instead of a cold
+// engine load. Residency, idle auto-stop, orphan-proofing (a killed window)
+// and degradation polish are ticket #10; the slot/kill structure below is the
 // shape #10 extends, but this ticket builds none of that.
 //
 // The window never sees the protocol: it sends the f32 LE sample bytes plus
@@ -20,12 +21,16 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import {
+  findEngine,
   findModelBundle,
   findRuntimeBinary,
+  hasDecodableSamples,
   parakeetThreads,
+  transcribe,
   type ModelBundle,
 } from "./parakeet.ts";
-import { MAX_SECONDS } from "./wav.ts";
+import { SOUND_LEVEL } from "./recorder.ts";
+import { HEADER_BYTES, MAX_SECONDS, SAMPLE_RATE, trimTrailingSilence } from "./wav.ts";
 
 // Windows-only: the binary name is always the .exe form. It ships in the same
 // runtime tarball as sherpa-onnx-offline.exe (zero new downloads).
@@ -62,6 +67,12 @@ const MAX_UTTERANCE_SECONDS = MAX_SECONDS + 60;
 // generic "transducer" type crashes on this bundle (missing vocab_size), so
 // it is never used.
 const MODEL_TYPE = "nemo_transducer";
+
+// Trailing-silence pad kept when trimming before the final decode (ticket
+// #9): long enough to protect a soft word ending from the cut - the proven
+// whisper-era value. The threshold is SOUND_LEVEL, the same gate the live
+// ticks use (see recorder.ts).
+const SILENCE_PAD_MS = 300;
 
 // The live server binary, found the same way as the CLI engine (managed
 // runtime dir first, then PATH).
@@ -450,9 +461,83 @@ export async function transcribeUtterance(input: {
   }
 }
 
+// ---------------------------------------------------------------------------
+// The final pass (ticket #9): one whole-recording decode that closes the
+// dictation session. It trims trailing silence, rides the resident server when
+// it is alive (the post-stop wait drops from a cold CLI load to a sub-second
+// decode), and falls back to the one-shot CLI spawn whenever the server is
+// unavailable - a dead server never costs the user the transcript.
+// ---------------------------------------------------------------------------
+
+// The recorded WAV (16-bit PCM mono at SAMPLE_RATE) as f32 samples for the
+// utterance protocol. The WAV is the authoritative recording (the live buffer
+// is the tapped view), so the final decode covers the COMPLETE recording -
+// including any words spoken after the last live-draft tick.
+function wavToFloatSamples(wav: Uint8Array): Float32Array {
+  const count = (wav.length - HEADER_BYTES) / 2;
+  const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+  const samples = new Float32Array(count);
+  for (let i = 0; i < count; i++) samples[i] = view.getInt16(HEADER_BYTES + i * 2, true) / 32768;
+  return samples;
+}
+
+// The final decode rides the resident server when it is alive; undefined means
+// "not available" and the caller falls back to the CLI.
+async function rideResidentServer(wav: Uint8Array): Promise<string | undefined> {
+  // Wait out an in-progress start rather than failing spuriously: a session
+  // shorter than the warm-up can stop before the server is ready (the same
+  // wait the ticks do).
+  const inflight = starting;
+  if (inflight !== undefined) await inflight.catch(() => false);
+  const current = slot;
+  if (current === undefined || current.dead) return undefined;
+  // Drain an in-flight tick decode so the final utterance never collides with
+  // it (the window's busy flag serializes ticks; the final pass is the only
+  // other sender). The tick settles on its reply, a dropped connection, or
+  // the utterance timeout - whichever comes first.
+  const deadline = Date.now() + UTTERANCE_TIMEOUT_MS;
+  while (current.pending !== undefined && !current.dead && Date.now() < deadline) {
+    await sleep(READY_POLL_MS);
+  }
+  try {
+    const samples = wavToFloatSamples(wav);
+    return await transcribeUtterance({
+      samples: new Uint8Array(samples.buffer),
+      sampleRate: SAMPLE_RATE,
+    });
+  } catch {
+    // The ride failed (dead, poisoned, timed out): the CLI fallback delivers.
+    return undefined;
+  }
+}
+
+// One final pass: trim trailing silence, then decode the complete recording.
+// Returns "" when there is nothing to transcribe: no sample above the sound
+// gate (the trim reports no sound) or a recording too short for the engine to
+// decode - the window shows the "No speech detected" toast, exactly as today.
+// The existing guarantees ride along: the CLI fallback keeps its assertWav,
+// decode timeout and sanitised failure quote; the ride keeps the utterance
+// timeout.
+export async function transcribeFinal(wav: Uint8Array): Promise<string> {
+  const padSamples = Math.round((SILENCE_PAD_MS * SAMPLE_RATE) / 1000);
+  const trimmed = trimTrailingSilence(wav, SOUND_LEVEL, padSamples);
+  if (trimmed === undefined || !hasDecodableSamples(trimmed.wav)) return "";
+  const ridden = await rideResidentServer(trimmed.wav);
+  if (ridden !== undefined) return ridden;
+  // The one-shot CLI path, verbatim: today's final pass, kept as the fallback
+  // whenever the server is unavailable (spawn failed, dead, poisoned, or
+  // never started).
+  const binary = findEngine();
+  const model = findModelBundle();
+  if (binary === undefined || model === undefined)
+    throw new Error("Dictation engine or speech model missing");
+  return transcribe(trimmed.wav, { binary, model, threads: parakeetThreads() });
+}
+
 // Stops the resident server: end the stream, close, kill, remove the temp log.
-// Never throws. Called when the dictation session ends, so nothing is
-// orphaned on the normal path.
+// Never throws. The window calls it once the final decode settles (finish) or
+// immediately on cancel (discard), so nothing is orphaned on the normal path.
+// Idempotent: with no slot the call is a no-op.
 export function stopLiveServer(): void {
   killSlot();
   startFailure = undefined;

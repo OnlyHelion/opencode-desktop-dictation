@@ -1,8 +1,9 @@
 import { SAMPLE_RATE, encodeWav } from "./wav.ts";
 
 // RMS above this counts as sound: the composer pill's heard indicator uses it
-// (silence with noise suppression stays well below). The mic meter is the
-// only reader, so the threshold lives here, next to the level it gates.
+// (silence with noise suppression stays well below). The live-draft gate and
+// the final-pass trim read the same threshold, so it lives here, next to the
+// level it gates.
 export const SOUND_LEVEL = 0.01;
 
 export interface Recording {
