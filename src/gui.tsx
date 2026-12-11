@@ -351,12 +351,15 @@ export default Plugin.define({
     // shared `toasted` flag keeps the count at one even when the failed start
     // and an in-flight tick fail on the same session. The last good draft
     // stays on screen and the final pass still delivers via the CLI fallback.
-    const poisonServer = (session: LiveSession, title: string) => {
+    // Issue #33: the reason is unbounded (server strings, err.message), so it
+    // rides the WRAPPING description under a fixed short title - the single-
+    // line toast title would truncate it.
+    const poisonServer = (session: LiveSession, reason: string) => {
       session.serverDown = true;
       stopTicking(session);
       if (!session.toasted) {
         session.toasted = true;
-        notify({ title, variant: "error" });
+        notify({ title: "Live dictation stopped", description: reason, variant: "error" });
       }
     };
 
@@ -662,7 +665,9 @@ export default Plugin.define({
     const ready = async () => {
       const check = await engine.check();
       if (check.error) {
-        notify({ title: check.error, variant: "error" });
+        // Issue #33: the engine error is unbounded - fixed short title, the
+        // message rides the wrapping description.
+        notify({ title: "Dictation error", description: check.error, variant: "error" });
         return false;
       }
       if (!check.runtime) {
@@ -743,16 +748,24 @@ export default Plugin.define({
             serverDown: false,
           }
         : undefined;
+      // Issue #33: the fallback message is a dynamic callback arg (today's
+      // recorder string is 59 chars - over the title budget), so a fixed
+      // short title carries the headline and the message wraps below it.
       recording = await record({
         deviceId: deviceId || undefined,
-        onFallback: (message) => notify({ title: message }),
+        onFallback: (message) => notify({ title: "Microphone fallback", description: message }),
         onSamples: liveSession
           ? (samples, micRate) => appendBlock(liveSession.state, samples, micRate)
           : undefined,
       });
       if (hold && !held) {
         discard();
-        notify({ title: `Hold ${recordKeys()} while you talk` });
+        // Issue #33: the key names are dynamic (the user's keybinds), so the
+        // fixed headline stays and the holding instruction wraps below it.
+        notify({
+          title: "Push-to-talk dictation",
+          description: `Hold ${recordKeys()} while you talk`,
+        });
         return;
       }
       toast?.dismiss();
@@ -946,7 +959,13 @@ export default Plugin.define({
         await (recording ? finish(recording) : start(hold));
       } catch (err) {
         discard();
-        notify({ title: err instanceof Error ? err.message : String(err), variant: "error" });
+        // Issue #33: err.message is unbounded - fixed short title, the
+        // message rides the wrapping description.
+        notify({
+          title: "Dictation error",
+          description: err instanceof Error ? err.message : String(err),
+          variant: "error",
+        });
       } finally {
         busy = false;
       }
