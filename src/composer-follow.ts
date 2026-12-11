@@ -211,6 +211,15 @@ function findEditor(): HTMLElement | null {
   return null;
 }
 
+// Identity string for the attach diagnostic: the element's
+// data-component attribute, falling back to data-slot (the
+// history-preview container is a composer-content). "NULL" when the
+// element could not be resolved at attach time.
+function describeElement(el: HTMLElement | null): string {
+  if (el === null) return "NULL";
+  return el.getAttribute("data-component") ?? el.getAttribute("data-slot") ?? "?";
+}
+
 // The reveal anchor for the current editor state: focused -> the host's
 // caret (paste-pattern guards verbatim); unfocused -> bottom-stick;
 // focused but no usable caret -> none.
@@ -243,6 +252,10 @@ export function startComposerFollow(): ComposerFollow {
   let selfScrollUntil = 0;
   let stopped = false;
   let frame = 0;
+  // Diagnostics: once-per-instance flags for the drift-skip lines (see
+  // the family comment at the attach log below).
+  let driftLoggedReveal = false;
+  let driftLoggedIntent = false;
 
   // The element the listeners and the observer bind to at attach time.
   // Within a session it is stable (the host rewrites the editor's
@@ -259,15 +272,30 @@ export function startComposerFollow(): ComposerFollow {
     try {
       const currentViewport = findViewport();
       const currentEditor = findEditor();
-      if (currentViewport === null || currentEditor === null) return; // drift: no-op
+      if (currentViewport === null || currentEditor === null) {
+        // drift: no-op, logged once per instance (see the family comment
+        // at the attach log).
+        if (!driftLoggedReveal) {
+          driftLoggedReveal = true;
+          console.log("[dictation] follow reveal skipped: no viewport/editor");
+        }
+        return;
+      }
       const bounds = currentViewport.getBoundingClientRect();
-      const delta = followReveal(pin, resolveAnchor(currentEditor), {
+      const anchor = resolveAnchor(currentEditor);
+      const delta = followReveal(pin, anchor, {
         scrollTop: currentViewport.scrollTop,
         scrollHeight: currentViewport.scrollHeight,
         clientHeight: currentViewport.clientHeight,
         viewportTop: bounds.top,
         viewportBottom: bounds.bottom,
       });
+      // Every resolved reveal, decision inputs (pre-write): one compact
+      // line per application - the accepted per-tick/per-render cadence
+      // while dictating, same family as gui.tsx's tick-reject lines.
+      console.log(
+        `[dictation] follow reveal: pin=${pin} anchor=${anchor.kind} delta=${delta} top=${currentViewport.scrollTop} scrollHeight=${currentViewport.scrollHeight} clientHeight=${currentViewport.clientHeight}`,
+      );
       if (delta === 0) return;
       selfScrollUntil = performance.now() + SELF_SCROLL_WINDOW_MS;
       currentViewport.scrollTop += delta;
@@ -293,8 +321,16 @@ export function startComposerFollow(): ComposerFollow {
     if (stopped) return;
     try {
       const currentViewport = findViewport();
-      if (currentViewport === null) return;
-      pin = pinAfterScrollEvent(
+      if (currentViewport === null) {
+        // Same drift story as applyReveal, separate code path: one line
+        // per instance (see the family comment at the attach log).
+        if (!driftLoggedIntent) {
+          driftLoggedIntent = true;
+          console.log("[dictation] follow intent skipped: no viewport");
+        }
+        return;
+      }
+      const nextPin = pinAfterScrollEvent(
         pin,
         "user",
         isAtBottom(
@@ -303,6 +339,16 @@ export function startComposerFollow(): ComposerFollow {
           currentViewport.clientHeight,
         ),
       );
+      // Pin transitions are the accidental-unpin diagnostic: log before
+      // assigning, so a view that stops following names the event that
+      // unpinned it. The assignment stays unconditional (identical value
+      // when the pin did not change - no behavior change).
+      if (nextPin !== pin) {
+        console.log(
+          `[dictation] follow pin: ${pin} -> ${nextPin} (top=${currentViewport.scrollTop} max=${currentViewport.scrollHeight - currentViewport.clientHeight})`,
+        );
+      }
+      pin = nextPin;
     } catch {
       // Silent no-op promise.
     }
@@ -348,12 +394,48 @@ export function startComposerFollow(): ComposerFollow {
   const stop = () => {
     if (stopped) return;
     stopped = true;
+    // Lifecycle line: fires per instance at every teardown - delivery
+    // settle-detach, discard, early exits (see the family comment below).
+    console.log("[dictation] follow stopped");
     if (frame !== 0) cancelAnimationFrame(frame);
     observer?.disconnect();
     viewport?.removeEventListener("scroll", onScroll);
     viewport?.removeEventListener("wheel", onIntent);
     viewport?.removeEventListener("touchmove", onIntent);
   };
+
+  // Diagnostics family (issue #29 field failure): the follow-scroll
+  // shipped and failed the Desktop hand-check - during a 2-3 minute
+  // dictation the composer text outgrew the visible area and the view
+  // never scrolled - yet renderer.log showed ZERO output from this
+  // module, because it logs nothing by design. That is the #28
+  // blind-spot pattern repeating: a silent DOM failure that cannot be
+  // attributed from the log. Lesson applied: silent DOM code must be
+  // attributable from renderer.log, so every decision point in this
+  // instance logs a `[dictation] follow` line - attach identity +
+  // scroller multiplicity (wrong-instance detection), reveal decision
+  // inputs, pin transitions (accidental unpin), stopped (lifecycle).
+  // Logging never changes behavior (same deltas, same pin logic, same
+  // writes), and anything that could throw (the extra DOM query below)
+  // is guarded: the silent-no-op promise holds.
+  try {
+    // Scroller multiplicity: how many composer-scroll divs exist in the
+    // document and how many are visible - multiple session tabs can have
+    // composers, so this is the wrong-instance diagnostic.
+    let scrollers = 0;
+    let visibleScrollers = 0;
+    for (const el of Array.from(
+      document.querySelectorAll<HTMLElement>('div[data-component="composer-scroll"]'),
+    )) {
+      scrollers += 1;
+      if (el.offsetParent !== null) visibleScrollers += 1;
+    }
+    console.log(
+      `[dictation] follow attached: viewport=${describeElement(viewport)} editor=${describeElement(editor)} scrollers=${scrollers} visible=${visibleScrollers}`,
+    );
+  } catch {
+    // Diagnostics must never throw.
+  }
 
   return { reveal: scheduleReveal, stop };
 }

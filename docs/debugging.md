@@ -36,6 +36,9 @@ Learned on Desktop 2.4.5.
 - The settings page REPLICATES the host's settings markup (class names and
   `data-component` attributes; see `src/settings-page.tsx`) instead of
   overriding its CSS - the stylesheet-injection precedent was removed with
-  the whisper-era port (fea223f). There is no element-level DOM access in
-  `src`: the plugin touches the host UI only through the plugin API and
-  window-level key listeners (`src/gui.tsx`).
+  the whisper-era port (fea223f). Element-level DOM access now exists too
+  (`src/composer-follow.ts`, issue #29): the host's `data-component`
+  selectors via querySelector, a ResizeObserver and scroll/wheel/touchmove
+  listeners - all behind null guards that degrade to a silent no-op on
+  drift. `src/gui.tsx` touches the host only through the plugin API and
+  window-level key listeners.
