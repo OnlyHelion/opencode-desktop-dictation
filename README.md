@@ -85,3 +85,9 @@ composer every couple of seconds, and the final pass after you stop refines it.
   happened.
 - **Cancel** (Escape, the Cancel pill, or the palette command) restores the pre-dictation text
   exactly - as long as you have not edited; once you have, your text stays.
+
+## Credits
+
+Based on [qonto/opencode-dictation](https://github.com/qonto/opencode-dictation) by
+[Qonto](https://github.com/qonto), MIT licensed. Windows support, the Parakeet (sherpa-onnx)
+engine, and live dictation were added in this project.
