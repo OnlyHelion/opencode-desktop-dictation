@@ -6,6 +6,21 @@ import { SAMPLE_RATE, encodeWav } from "./wav.ts";
 // level it gates.
 export const SOUND_LEVEL = 0.01;
 
+// Fixed x8 input gain, ahead of every audio path (issue #16). Parakeet drops
+// trailing words at peaks <= 0.010, inconsistently by context; a fixed
+// multiplicative gain lifts them above the model's floor and above SOUND_LEVEL
+// without touching normal-volume speech. Probe-measured on the real engine:
+// the normal-volume transcript is identical and tick-to-tick churn is
+// unchanged - a fixed gain is per-sample invariant. Whole-buffer normalisation
+// was the rejected alternative: a loud passage attenuates the quiet tail.
+// One gain node covers the tap + analyser + MediaStreamDestination, so the
+// live draft, the final WAV, the gate and the heard indicator all hear one
+// signal. Residuals: the model's floor is context-dependent (peaks at 0.007
+// still drop), and samples above 1.0 hard-clip at encode/render (TTS proved
+// the transcript invariant under it; a soft limiter is the fallback if real
+// voices distort).
+export const INPUT_GAIN = 8;
+
 export interface Recording {
   // Mic loudness, as RMS from 0 to 1.
   level(): number;
@@ -16,8 +31,10 @@ export interface Recording {
 // Records the microphone, then decodes and resamples to 16 kHz mono WAV for
 // the final pass. The analyser meter stays: the composer pill shows sound
 // from it. When `options.onSamples` is given, the same stream is also tapped
-// for live dictation (see below); without it there is no tap and recording
-// behaves exactly as before.
+// for live dictation (see below); without it there is no tap and only the
+// recording runs. Every path - tap, analyser and the recorded WAV - reads
+// through the same fixed input gain (INPUT_GAIN), so all of them hear one
+// signal.
 //
 // `options.deviceId` pins the recording to one microphone (exact match). When
 // that device is gone or unavailable the call falls back to the system default
@@ -48,15 +65,24 @@ export async function record(options?: {
   } else {
     stream = await navigator.mediaDevices.getUserMedia({ audio: { ...base } });
   }
-  const recorder = new MediaRecorder(stream);
-  const chunks: Blob[] = [];
-  recorder.ondataavailable = (event) => chunks.push(event.data);
-  recorder.start();
+  // The audio graph comes first, and the recorder rides its output (issue
+  // #16): the tap and the recorder are SEPARATE streams, so one gain node
+  // ahead of both is what makes the final WAV carry the gain - the raw mic
+  // stream must never reach the MediaRecorder directly.
   const meter = new AudioContext();
   const analyser = meter.createAnalyser();
   const source = meter.createMediaStreamSource(stream);
-  source.connect(analyser);
+  const gain = meter.createGain();
+  gain.gain.value = INPUT_GAIN;
+  source.connect(gain);
+  gain.connect(analyser);
   const samples = new Float32Array(analyser.fftSize);
+  const dest = meter.createMediaStreamDestination();
+  gain.connect(dest);
+  const recorder = new MediaRecorder(dest.stream);
+  const chunks: Blob[] = [];
+  recorder.ondataavailable = (event) => chunks.push(event.data);
+  recorder.start();
   // Live-dictation tap. ScriptProcessorNode is deprecated but functional, and
   // the only tap that works from the single bundled gui-experimental.cjs:
   // AudioWorklet needs a separate loadable module file, which this plugin does
@@ -70,7 +96,7 @@ export async function record(options?: {
     tap = meter.createScriptProcessor(4096, 1, 1);
     const mute = meter.createGain();
     mute.gain.value = 0;
-    source.connect(tap);
+    gain.connect(tap);
     tap.connect(mute);
     mute.connect(meter.destination);
     tap.onaudioprocess = (event) => {
@@ -80,6 +106,8 @@ export async function record(options?: {
   }
   const release = () => {
     tap?.disconnect();
+    gain.disconnect();
+    source.disconnect();
     stream.getTracks().forEach((track) => track.stop());
     void meter.close();
   };

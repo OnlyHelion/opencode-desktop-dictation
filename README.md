@@ -62,8 +62,9 @@ Open **Settings → Dictation**.
   recording decodes in roughly 18 s worst case on CPU; the final pass has a 120 s timeout. Engine
   failures (crash, timeout, missing install) surface as toast messages quoting the failure.
 - Digital silence decodes to empty text, which shows as a **No speech detected** toast instead of garbage.
-- Very quiet trailing words (near the engine's sensitivity floor) can be dropped; quiet-input gain is
-  planned as a follow-up.
+- Recordings pass through a fixed x8 input gain before transcription, so the engine's effective sensitivity
+  floor is roughly 8x lower and soft words transcribe. Words below that floor can still be dropped - the
+  floor depends on the surrounding audio.
 - Engine memory scales with recording length (a bounded high-water mark; worst case around 7-8 GB peak
   on near-cap decodes) and is released within about two minutes of idle, stop or cancel.
 
