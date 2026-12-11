@@ -145,6 +145,107 @@ test("extendDraft flags a revision when the fresh decode rewrites earlier words"
   assert.deepEqual(extendDraft("cat sat", "the cat sat"), { kind: "revision" });
 });
 
+// Growth-only rendering, refined for issue #18: the model retro-fits
+// punctuation, whitespace and case inside the still-settling head, and the
+// raw startsWith test rejected EVERY such tick - the rendered draft froze for
+// the rest of the session (measured: 2 renders in 70 s, 60% of words never
+// rendered). The rule now compares the head ignoring those differences, and
+// recovers flow past a single revised word (a corrected mishearing or a
+// flip-flop) by appending the decode's new words. Rendered words are still
+// never rewritten: the revised word keeps whatever was rendered.
+
+test("extendDraft extends past punctuation retro-fit inside the rendered head", () => {
+  // The model retro-fitted a comma inside the rendered text: still extends,
+  // the rendered head keeps its own characters, nothing new to append.
+  assert.deepEqual(extendDraft("hello world", "hello, world"), { kind: "extend", suffix: "" });
+  // Punctuation retro-fit AND new words: only the new tail renders.
+  assert.deepEqual(extendDraft("testing the system", "testing, the system works"), {
+    kind: "extend",
+    suffix: " works",
+  });
+  // The #18 stall: a period retro-fitted mid-head must not freeze the draft.
+  assert.deepEqual(extendDraft("...left comments.", "...left comments on two of them."), {
+    kind: "extend",
+    suffix: " on two of them.",
+  });
+});
+
+test("extendDraft extends past whitespace and case retro-fits", () => {
+  // Whitespace runs differ: extends, the rendered keeps its own spacing.
+  assert.deepEqual(extendDraft("new  york", "new york city"), { kind: "extend", suffix: " city" });
+  // Case differs in the rendered head: extends, the rendered keeps its case.
+  assert.deepEqual(extendDraft("Hello world", "hello world today"), {
+    kind: "extend",
+    suffix: " today",
+  });
+});
+
+test("extendDraft appends the raw tail when fresh adds punctuation at the end", () => {
+  // Rendered ends on a word char: the decode's added punctuation is kept.
+  assert.deepEqual(extendDraft("testing", "testing, and more"), {
+    kind: "extend",
+    suffix: ", and more",
+  });
+});
+
+test("extendDraft keeps the rendered head's punctuation when fresh disagrees", () => {
+  // Rendered ends on a period; fresh retro-fitted a comma at the same spot:
+  // the period stays (rendered words are never rewritten), the new words are
+  // separated by one space - never "hello., world".
+  assert.deepEqual(extendDraft("hello.", "hello, world"), { kind: "extend", suffix: " world" });
+  // The same disagreement at a sentence boundary.
+  assert.deepEqual(extendDraft("...tomorrow.", "...tomorrow, alright"), {
+    kind: "extend",
+    suffix: " alright",
+  });
+});
+
+test("extendDraft completes a partial last word instead of blocking", () => {
+  // Early decodes hear a partial word; the next decode completes it.
+  assert.deepEqual(extendDraft("the c", "the cat sat"), { kind: "extend", suffix: "at sat" });
+  // A word the model later splits/corrects ("cats" -> "cat sat"): the
+  // single-word revision recovery appends the new words and keeps "cats".
+  assert.deepEqual(extendDraft("the cats", "the cat sat"), { kind: "extend", suffix: " sat" });
+});
+
+test("extendDraft recovers flow past a single revised word", () => {
+  // A corrected mishearing at the rendered tail (spoke<->spent): the
+  // rendered word stays, the new words still land at the end.
+  assert.deepEqual(extendDraft("I spoke", "I spent about an hour"), {
+    kind: "extend",
+    suffix: " about an hour",
+  });
+  // A head flip-flop (reviewed<->review) with new words beyond: same.
+  assert.deepEqual(extendDraft("I reviewed the plan", "I review the plan today"), {
+    kind: "extend",
+    suffix: " today",
+  });
+  // pool<->pull flip-flop at the rendered tail.
+  assert.deepEqual(extendDraft("the first pool", "the first pull request"), {
+    kind: "extend",
+    suffix: " request",
+  });
+  // Even an unrelated single-word revision flows: the rendered word is
+  // locked (never rewritten), the new words still land - the final pass
+  // repairs the locked word. Freezing would be worse than one stale word.
+  assert.deepEqual(extendDraft("go left now", "go right now later"), {
+    kind: "extend",
+    suffix: " later",
+  });
+});
+
+test("extendDraft blocks rephrases and duplicating shifts", () => {
+  // More than one revised word: not a single-word revision.
+  assert.deepEqual(extendDraft("I went to the store", "I went to buy milk"), { kind: "revision" });
+  // A segmentation shift: the decode re-anchored and the appended tail
+  // duplicates the revised word ("world" + "world") - block.
+  assert.deepEqual(extendDraft("world", "oh world"), { kind: "revision" });
+  // The same shift with more rendered context: block.
+  assert.deepEqual(extendDraft("go home", "go to home"), { kind: "revision" });
+  // A revised tail word with no new words after it: nothing to append.
+  assert.deepEqual(extendDraft("I spoke", "I spent"), { kind: "revision" });
+});
+
 // The per-tick composer write decision (issue #17). The composer text the tick
 // observes decides: if it no longer holds baseline + rendered the user took over
 // (yield, edits win); otherwise the growth-only suffix is appended, or nothing
@@ -185,6 +286,26 @@ test("planDraftWrite skips on a revision or an empty suffix", () => {
   });
   // The decode added nothing new (empty suffix): skip, no write.
   assert.deepEqual(planDraftWrite("hello", "hello", "basehello", "base"), { kind: "none" });
+});
+
+test("planDraftWrite appends through the #18 growth paths when the composer is untouched", () => {
+  // Punctuation retro-fit in the head with a new tail: append the tail.
+  assert.deepEqual(
+    planDraftWrite("hello world", "hello, world and more", "basehello world", "base"),
+    {
+      kind: "append",
+      suffix: " and more",
+    },
+  );
+  // Single-word revision recovery: append the decoded words beyond rendered.
+  assert.deepEqual(planDraftWrite("I spoke", "I spent about an hour", "baseI spoke", "base"), {
+    kind: "append",
+    suffix: " about an hour",
+  });
+  // The revision recovery never overrides a user edit: yield still wins.
+  assert.deepEqual(planDraftWrite("I spoke", "I spent about an hour", "baseI spoke USER", "base"), {
+    kind: "yield",
+  });
 });
 
 // "Edits win" (issue #17): the composer no longer holds exactly baseline +

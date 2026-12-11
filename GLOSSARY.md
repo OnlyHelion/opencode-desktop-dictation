@@ -13,15 +13,19 @@ _Avoid_: recording, capture, take
 **Live draft**:
 The provisional transcript that grows while the user is still speaking. It is
 **growth-only**: the **rendered draft** is never rewritten mid-session (a
-revision waits for the **final pass**), and the whole thing is replaced by the
-**final pass** when the **dictation session** stops.
+revision waits for the **final pass**, except for the single-word recovery the
+**rendered draft** describes), and the whole thing is replaced by the **final
+pass** when the **dictation session** stops.
 _Avoid_: preview, interim transcript, draft text
 
 **Rendered draft**:
 The growth-only text a **live draft** has appended to the composer so far: new
 words land at the end and text already rendered is stable, so the user can read
-it or position their cursor against it. A fresh decode that revises earlier
-words is not adopted mid-session.
+it or position their cursor against it. A fresh decode is adopted when it still
+holds the rendered words in order, ignoring punctuation, whitespace and case
+differences in the head; if it revises exactly one earlier word, that word
+stays as rendered and the decode's new words still land at the end. Any other
+revision waits for the **final pass**.
 _Avoid_: draft, provisional text
 
 **Baseline**:
