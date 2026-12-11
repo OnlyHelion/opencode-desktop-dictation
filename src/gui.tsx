@@ -2,6 +2,7 @@ import { Schema } from "effect";
 import { createSignal, onCleanup } from "solid-js";
 import {
   Command,
+  type Composer,
   ComposerPill,
   type ComposerPillView,
   Ipc,
@@ -11,6 +12,28 @@ import {
   type ToastHandle,
   type ToastOptions,
 } from "@opencode/plugin/gui";
+import {
+  appendBlock,
+  assembleDraft,
+  collectSamples,
+  createLiveSession,
+  insertOutcome,
+  type LiveSessionState,
+  LIVE_TICK_MS,
+  markDecoded,
+  placeCorrection,
+  planDraftWrite,
+  textObservation,
+  tickDecision,
+  toUtteranceBytes,
+} from "./live-session.ts";
+import {
+  startLiveServer,
+  stopLiveServer,
+  transcribeFinal,
+  transcribeUtterance,
+} from "./live-server.ts";
+import { plainEnter, plainEscape } from "./keys.ts";
 import { type Recording, SOUND_LEVEL, record } from "./recorder.ts";
 import {
   downloadModel,
@@ -18,13 +41,11 @@ import {
   findEngine,
   findModelBundle,
   modelSize,
-  parakeetThreads,
   runtimeSize,
-  transcribe,
 } from "./parakeet.ts";
 import { SettingsView } from "./settings-page.tsx";
 import { DEFAULT_SETTINGS, Settings, resolveInputDeviceId } from "./settings.ts";
-import { MAX_SECONDS } from "./wav.ts";
+import { MAX_SECONDS, SAMPLE_RATE } from "./wav.ts";
 
 // How long the pill shows sound after the last sound.
 const HEARD_MS = 1000;
@@ -40,6 +61,12 @@ const MODIFIERS = {
 const DECLINE_DESCRIPTION =
   "Nothing was downloaded. Start dictation again and confirm the download to continue.";
 
+// One-time notices for the issue #25 write-stops (plain, informational: no
+// variant). Each fires at most once per session: the tick returns early once
+// `stopped` is set, so a second stop reason never re-notifies.
+const STOP_EMPTY_NOTICE = "Dictation stopped because you cleared the box.";
+const STOP_SWITCH_NOTICE = "Dictation stopped because you switched sessions.";
+
 const formatElapsed = (ms: number) => {
   const seconds = Math.floor(ms / 1000);
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
@@ -50,9 +77,79 @@ type Status =
   | { kind: "transcribing" }
   | { kind: "downloading"; what: string };
 
+// One live-draft session: the growing-buffer state (see live-session.ts) plus
+// the composer handle, the baseline text captured at start, the temporal
+// rendered record, and the lifecycle flags. `busy` lives in the state; the
+// tick skips while it is set.
+interface LiveSession {
+  state: LiveSessionState;
+  // The composer captured when dictation started. The host's composer handle
+  // follows the route: every write through it targets the session routed AT
+  // THE MOMENT OF THE WRITE, not necessarily the session dictation started
+  // with. The sessionKey identity guard is what keeps live writes from
+  // landing in a different session's composer after a switch.
+  composer: Composer;
+  // The routed session's key when dictation started (SessionRef.key: unique
+  // across servers): the identity the per-tick guard compares against
+  // ctx.sessions.current().
+  sessionKey: string | undefined;
+  baseline: string;
+  // Everything spoken so far, in SPEECH ORDER (issue #20): a temporal record,
+  // not a claim about the composer layout - the words may sit at the end
+  // (linear session) or scattered where the user's cursor placed them (cursor
+  // session). extendDraft compares records, so placement is invisible to it.
+  // Empty until the first placement.
+  rendered: string;
+  // Set once the user edits the composer's TEXT mid-dictation - typed or
+  // deleted (a race also sets it): dictation KEEPS FILLING at their cursor
+  // (issue #25 - the edit is never undone, dictation only ever adds). A click
+  // alone does NOT set it: it redirects inserts (issue #20). Recording,
+  // buffer and the final-pass plumbing continue. Survives to finish()/discard().
+  userEdited: boolean;
+  // Set once dictation stops writing to the composer for the rest of the
+  // session (issue #25): "switch" (they switched sessions - the
+  // route-following composer handle would write into the NEW session) or
+  // "race" (the user acted mid-write; a defensive net) - recording, buffer
+  // and the final pass continue for those. "empty" (the user cleared the
+  // box - deliberate silence) ENDS THE WHOLE SESSION instead (issue #26):
+  // recording cancelled, no final pass. undefined: still writing. Survives
+  // to finish()/discard().
+  stopped?: "empty" | "switch" | "race";
+  // Set by endLive() so an in-flight decode never writes after finish()/cancel().
+  done: boolean;
+  toasted: boolean;
+  // Diagnostics (issue #28): consecutive tick rejects - how many ticks in a
+  // row the growth rule turned down. Logged to the window console (which
+  // lands in Desktop's renderer.log), never acted on; a successful append
+  // resets it. A rising count is the freeze fingerprint for v0.6.1.
+  rejects: number;
+  // The live path is over for this session: the server failed to start, or
+  // died mid-session (poison-once - it is never retried within the session).
+  // No more draft updates and no more tick calls; the session still runs to
+  // the final pass, which delivers via the CLI fallback (stories 17, 18: a
+  // live hiccup never costs the user their words).
+  serverDown: boolean;
+}
+
 // One recording in, one transcript out: the final pass carries only the wav.
 const TranscribeInput = Schema.Struct({
   wav: Schema.Uint8Array,
+});
+
+// One whole-buffer live utterance: the 16 kHz recording so far as f32 LE bytes
+// plus the rate. The main half encodes the websocket frame; the window never
+// sees the protocol.
+const UtteranceInput = Schema.Struct({
+  samples: Schema.Uint8Array,
+  sampleRate: Schema.Number,
+});
+
+// The live-server start result: ok=false means "run the session final-only"
+// (one toast with the reason, no draft updates; the final pass still
+// delivers via the CLI fallback).
+const StartOutput = Schema.Struct({
+  ok: Schema.Boolean,
+  reason: Schema.optional(Schema.String),
 });
 
 // Presence of the engine runtime and of the fixed speech model bundle, plus
@@ -73,6 +170,14 @@ const DictationIpc = Ipc.define({
     downloadRuntime: {},
     downloadModel: {},
     transcribe: { input: TranscribeInput, output: Schema.String },
+    // Live draft: start/stop the resident server, and one whole-buffer
+    // utterance per tick. startLiveServer/stopLiveServer never throw (a live
+    // hiccup must not break dictation): a failed start returns { ok: false,
+    // reason } and the window runs the session final-only. transcribeUtterance
+    // throws readable errors the window toasts at most once per session.
+    startLiveServer: { output: StartOutput },
+    stopLiveServer: {},
+    transcribeUtterance: { input: UtteranceInput, output: Schema.String },
   },
 });
 
@@ -93,11 +198,28 @@ export default Plugin.define({
     let busy = false;
     let toast: ToastHandle | undefined;
     let meter: ReturnType<typeof setInterval> | undefined;
+    // The live-draft session, while one is running (live dictation on).
+    let live: LiveSession | undefined;
+    let liveTimer: ReturnType<typeof setInterval> | undefined;
     const [status, setStatus] = createSignal<Status>();
 
     const notify = (options: ToastOptions) => {
       toast?.dismiss();
       toast = ctx.toast.show(options);
+    };
+
+    // Issue #26/#27: clearing the box ends the ENTIRE session - the clear is
+    // a deliberate stop signal. One teardown path for both detectors: the
+    // meter (issue #27, ~100 ms - the primary detector, so the stop is
+    // immediate) and the decode tick (backstop). Sets the stop reason FIRST
+    // so discard()'s baseline restore is skipped (the cleared box stays as
+    // the user left it), fires the one-time notice, then tears everything
+    // down: recording cancelled, meter off, no final pass (the stop guard
+    // would have delivered nothing anyway).
+    const stopForClear = (session: LiveSession) => {
+      session.stopped = "empty";
+      notify({ title: STOP_EMPTY_NOTICE });
+      discard();
     };
 
     const startMeter = (current: Recording) => {
@@ -109,11 +231,237 @@ export default Plugin.define({
           void toggle();
           return;
         }
+        // Issue #27: watch the composer between decode ticks so a clear stops
+        // the session immediately instead of up to LIVE_TICK_MS (2 s) later.
+        // Same pure check as the tick's backstop; the session-identity guard
+        // mirrors runUtterance (a switched-away composer must not be read as
+        // "cleared" - the switch guard there owns that case).
+        const session = live;
+        if (
+          session !== undefined &&
+          session.stopped === undefined &&
+          ctx.sessions.current()?.key === session.sessionKey &&
+          textObservation(session.rendered, session.state.lastText, session.composer.text())
+            .kind === "stop-empty"
+        ) {
+          stopForClear(session);
+          return;
+        }
         if (current.level() > SOUND_LEVEL) lastSound = now;
         setStatus({ kind: "dictating", elapsed: now - started, heard: now - lastSound < HEARD_MS });
       };
       tick();
       meter = setInterval(tick, METER_MS);
+    };
+
+    // Stop the live draft: the tick timer stops and any in-flight decode is
+    // forbidden to write to the composer afterwards (session.done).
+    // `keepServer` (finish()): the resident server is left to the main half -
+    // transcribeFinal turns it into an idle resident (~120 s window) once the
+    // final decode settles, so the next session can start instantly (ticket
+    // #10). !keepServer (discard(): cancel, window teardown): stop the server
+    // now - an abandoned session does not get to hold its RAM. Fire-and-forget
+    // - with no slot the main side no-ops.
+    const endLive = (keepServer = false) => {
+      if (liveTimer !== undefined) {
+        clearInterval(liveTimer);
+        liveTimer = undefined;
+      }
+      const session = live;
+      live = undefined;
+      if (session) session.done = true;
+      if (!keepServer) void engine.stopLiveServer().catch(() => {});
+    };
+
+    // Stop this session's tick timer: the server is down and the draft side
+    // is over (the final pass still delivers). Only clears the timer when it
+    // is this session's - a newer session owns any current timer.
+    const stopTicking = (session: LiveSession) => {
+      if (session === live && liveTimer !== undefined) {
+        clearInterval(liveTimer);
+        liveTimer = undefined;
+      }
+    };
+
+    // The live path is over for this session (poison-once): mark the server
+    // down, stop the tick timer, and toast the reason exactly once - the
+    // shared `toasted` flag keeps the count at one even when the failed start
+    // and an in-flight tick fail on the same session. The last good draft
+    // stays on screen and the final pass still delivers via the CLI fallback.
+    const poisonServer = (session: LiveSession, title: string) => {
+      session.serverDown = true;
+      stopTicking(session);
+      if (!session.toasted) {
+        session.toasted = true;
+        notify({ title, variant: "error" });
+      }
+    };
+
+    // Warm the resident server at session start. Inside the idle window this
+    // returns instantly (reuse). A failed start means ONE clear toast (reason
+    // verbatim) and a final-only session: no draft updates, no retry spam -
+    // the final pass still delivers via the CLI fallback. The shared
+    // `toasted` flag keeps the count at exactly one even when an in-flight
+    // tick fails on the same start.
+    const warmServer = async (session: LiveSession) => {
+      let result: { ok: boolean; reason?: string } | undefined;
+      try {
+        result = await engine.startLiveServer();
+      } catch {
+        // startLiveServer never throws by contract; a transport failure is
+        // treated as a start failure.
+      }
+      if (session.done) return;
+      if (result === undefined || !result.ok) {
+        poisonServer(session, result?.reason ?? "Live dictation server failed to start");
+      }
+    };
+
+    // One live-draft tick: re-decode the whole buffer when there is new speech
+    // and the previous decode is not still running. The growing-buffer design
+    // means every send covers the whole recording so far, so skipping a tick
+    // (busy or silent) loses nothing - the next send re-decodes everything.
+    const liveTick = (session: LiveSession) => {
+      // Server down (start failed or died mid-session): the draft side is
+      // over - no tick calls, no toasts. The final pass still delivers.
+      if (session.serverDown) return;
+      const decision = tickDecision(session.state);
+      if (decision !== "send") return; // busy or silent: skip, nothing consumed
+      session.state.busy = true;
+      const samples = collectSamples(session.state);
+      // The send covers everything appended so far: advance the watermark so
+      // the next tick's new-speech gate only looks at audio that arrives after.
+      markDecoded(session.state);
+      void runUtterance(session, samples);
+    };
+
+    // Send one whole-buffer utterance and grow the draft with the result.
+    // Growth-only (issue #17): the rendered record is never rewritten
+    // mid-session; a fresh decode that revises earlier words is skipped (the
+    // final pass repairs). Cursor-following placement (issue #20): every
+    // write is an insert at the host's cursor, so the words land where the
+    // user's cursor sits - the end for the default flow, mid-text when the
+    // user clicked a gap (before dictation, between sessions or between
+    // ticks). Keep filling (issue #25): a TEXT change (typing/deleting) no
+    // longer stops dictation - the user's edit is never undone and the words
+    // keep appearing at their cursor. Two things stop writing (issue #25):
+    // switching sessions (the route-following composer handle would write
+    // into the NEW session) and a detected race - recording and the final
+    // pass still run for those. Clearing the box ENDS THE WHOLE SESSION
+    // (issue #26): the clear is a deliberate stop signal, so the recording is
+    // cancelled and there is no final pass. Errors: toast at
+    // most once per session, freeze the draft at its last good text, stop
+    // ticking (the poisoned server is never retried within the session) -
+    // the final pass still delivers the full transcript.
+    const runUtterance = async (session: LiveSession, samples: Float32Array) => {
+      try {
+        const text = await engine.transcribeUtterance({
+          samples: toUtteranceBytes(samples),
+          sampleRate: SAMPLE_RATE,
+        });
+        // finish()/discard() may have landed while the decode was in flight.
+        if (session.done) return;
+        // An empty result keeps the last good draft (one bad update must not
+        // ruin the dictation); the final pass repairs everything anyway.
+        if (text === "") {
+          // Diagnostics (issue #28): window console.* lands in Desktop's
+          // renderer.log - evidence for the v0.6.1 hitch investigation.
+          console.log("[dictation] empty decode (last good draft kept)");
+          return;
+        }
+        // Writing already stopped (a clear, a session switch or a race): the
+        // user's context wins for the rest of the session. Recording, buffer
+        // and the final pass keep running.
+        if (session.stopped !== undefined) return;
+        // Session-identity guard (issue #25): the composer handle follows the
+        // route, so after a switch every write would land in the NEW session's
+        // composer. The divergence check alone cannot tell a switch (another
+        // session's text) from an edit (this session's text moved) - compare
+        // the routed session's key with the one dictation started with, and
+        // stop writing on a mismatch. This guard runs BEFORE the text
+        // observation. Delivery of the recorded words after a switch is #19
+        // territory: never write into the wrong place, no delivery magic.
+        if (ctx.sessions.current()?.key !== session.sessionKey) {
+          session.stopped = "switch";
+          notify({ title: STOP_SWITCH_NOTICE });
+          return;
+        }
+        // The composer-text check (issue #25): a divergence means the user
+        // edited - keep filling at their cursor (the edit is never undone),
+        // NOT a stop. An empty box WITH rendered words means the user cleared
+        // it: deliberate silence, stop writing (the empty check runs first, so
+        // an empty composer never receives inserts). Layout-agnostic: the
+        // record may sit anywhere in the text.
+        const current = session.composer.text();
+        const observation = textObservation(session.rendered, session.state.lastText, current);
+        if (observation.kind === "stop-empty") {
+          // Issue #26/#27: the meter is the primary clear detector (it stops
+          // the session within ~100 ms); this tick branch is the backstop for
+          // a clear that happens while no meter beat lands (e.g. mid-decode).
+          stopForClear(session);
+          return;
+        }
+        if (observation.kind === "edited") session.userEdited = true;
+        // The pure growth decision: skip on a revision or an empty suffix,
+        // otherwise the new suffix is ready to insert.
+        const decision = planDraftWrite(session.rendered, text);
+        if (decision.kind === "none") {
+          // Diagnostics (issue #28): the consecutive-reject count IS the
+          // freeze fingerprint - a stable head revision the growth rule keeps
+          // turning down shows here as a rising count while words stop.
+          session.rejects += 1;
+          console.log(
+            `[dictation] tick rejected: no growth (rendered ${session.rendered.length} chars, decode ${text.length} chars, consecutive ${session.rejects})`,
+          );
+          return;
+        }
+        // Insert at the host's cursor (non-destructive: the host does not
+        // replace selected text). The first placement inserts too (issue
+        // #20): the session's words follow the cursor from word one - the
+        // baseline is already in the composer, and a cursor the user placed
+        // before dictation (or between sessions) is where the words land.
+        // After a mid-session edit the cursor sits wherever the user left it,
+        // so the words keep filling at it (issue #25).
+        session.composer.insert(decision.suffix);
+        // Post-insert accounting: the insert is a pure splice, so a length
+        // that grew by exactly the suffix means it landed cleanly; anything
+        // else is a race (the user acted mid-write) - stop writing, and the
+        // raced write is not recorded (removing it could erase a concurrent
+        // edit). A clean landing at the end keeps the session linear; a clean
+        // landing elsewhere is the cursor feature (issue #20), not a stop:
+        // the session becomes a cursor session and dictation keeps going.
+        const after = session.composer.text();
+        const outcome = insertOutcome(current, after, decision.suffix);
+        if (outcome.kind === "race") {
+          // Never keep writing after a detected race (issue #25): the user
+          // acted mid-write, so their text wins for the rest of the session.
+          // Diagnostics (issue #28): a race is the other SILENT way live
+          // words stop - log the lengths so the two suspects stay separate.
+          console.log(
+            `[dictation] race stop (before ${current.length} chars, after ${after.length} chars, suffix ${decision.suffix.length} chars)`,
+          );
+          session.userEdited = true;
+          session.stopped = "race";
+          return;
+        }
+        if (outcome.kind === "spatial") session.state.linear = false;
+        session.rendered += decision.suffix;
+        session.state.lastText = after;
+        session.rejects = 0;
+      } catch (err) {
+        // Mid-session death (or a failed start landing on this tick): the
+        // draft side is over for this session - one toast, the last good
+        // draft stays on screen, and the final pass still arrives.
+        if (!session.done) {
+          const message = err instanceof Error ? err.message : String(err);
+          // Diagnostics (issue #28): the third way live words stop - the
+          // toast is not logged anywhere, so the reason goes to renderer.log.
+          console.log(`[dictation] session stopped writing (server death): ${message}`);
+          poisonServer(session, message);
+        }
+      } finally {
+        session.state.busy = false;
+      }
     };
 
     const endRecording = () => {
@@ -125,7 +473,42 @@ export default Plugin.define({
     };
 
     const discard = () => {
+      // Cancel (or window teardown): capture the live session before endLive
+      // clears it, then stop everything now.
+      const session = live;
       recording?.cancel();
+      endLive();
+      // Cancel restores the composer to the baseline EXACTLY: an abandoned
+      // dictation leaves no trace - no draft, no stray text (spec #7, story
+      // 22). But ONLY while the session was left alone: no user edit and no
+      // stop. Once the user edited (keep-filling, issue #25) or dictation
+      // stopped (a clear, a session switch or a race), their text wins and
+      // cancel leaves it as-is - the dictation words and their edit cannot be
+      // separated safely. The stop check covers a switch too: the composer
+      // handle follows the route, so a setText after a switch would write the
+      // baseline into the NEW session's composer. While untouched, the
+      // composer holds only the baseline plus dictation words (clicks redirect
+      // inserts but never change text), so setText(baseline) erases exactly
+      // them - safe in both layouts (issue #20: the words may sit mid-text).
+      // The lastText comparison closes the window a tick cannot: the user may
+      // have typed or deleted since the last tick without a tick seeing it
+      // yet. The restore runs AFTER endLive set done, so an in-flight decode
+      // can never write after it (runUtterance checks done before writing). A
+      // cancelled session toasts nothing. Best effort: at window teardown the
+      // composer handle may be gone, and a failed restore must never break
+      // the discard path.
+      if (session !== undefined && !session.userEdited && session.stopped === undefined) {
+        try {
+          const current = session.composer.text();
+          // Skip the write when nothing was placed: setText would reset the
+          // cursor for no reason.
+          if (current !== session.baseline && current === session.state.lastText) {
+            session.composer.setText(session.baseline);
+          }
+        } catch {
+          // Best effort: stale composer at teardown.
+        }
+      }
       endRecording();
     };
 
@@ -192,16 +575,41 @@ export default Plugin.define({
     const start = async (hold: boolean) => {
       const composer = ctx.screen.current()?.composer;
       if (!composer) {
-        notify({ title: "Open a session first", variant: "error" });
+        notify({ title: "Dictation needs an open session", variant: "error" });
         return;
       }
       if (!(await ready())) return;
       // Pin the recording to the chosen mic, if any; a stale deviceId falls
       // back to the default mic with a toast instead of failing.
       const deviceId = resolveInputDeviceId(settings().inputDeviceId);
+      // With live dictation on, create the live session before record() so the
+      // tap's first block has somewhere to land (the tap starts with the
+      // recording). The baseline is the composer text captured at start: it
+      // seeds the session's change detection (lastText) too.
+      const baseline = composer.text();
+      const liveSession: LiveSession | undefined = settings().liveDictation
+        ? {
+            state: createLiveSession(baseline),
+            composer,
+            // The routed session's identity at start: the per-tick guard
+            // compares against it (issue #25).
+            sessionKey: ctx.sessions.current()?.key,
+            baseline,
+            rendered: "",
+            userEdited: false,
+            stopped: undefined,
+            done: false,
+            toasted: false,
+            rejects: 0,
+            serverDown: false,
+          }
+        : undefined;
       recording = await record({
         deviceId: deviceId || undefined,
         onFallback: (message) => notify({ title: message }),
+        onSamples: liveSession
+          ? (samples, micRate) => appendBlock(liveSession.state, samples, micRate)
+          : undefined,
       });
       if (hold && !held) {
         discard();
@@ -210,20 +618,43 @@ export default Plugin.define({
       }
       toast?.dismiss();
       startMeter(recording);
+      if (liveSession) {
+        live = liveSession;
+        liveTimer = setInterval(() => liveTick(liveSession), LIVE_TICK_MS);
+        // Warm the resident server so its model load overlaps the first
+        // seconds of speech. Inside the idle window this returns instantly
+        // (reuse of the previous session's server). Fire-and-forget: a
+        // failed start means one toast and a final-only session (the final
+        // pass still delivers); transcribeUtterance waits out the warm-up.
+        void warmServer(liveSession);
+      }
     };
 
     const finish = async (current: Recording) => {
+      // End the live draft first: the tick timer stops and any in-flight decode
+      // is forbidden to write to the composer afterwards. The resident server
+      // stays alive through the final decode - it rides the decode when it can
+      // (ticket #9) - and the main half turns it into an idle resident once
+      // the decode settles (ticket #10): no stop call here; the ~120 s window
+      // and the auto-stop live on the main side, so the next session can
+      // start instantly and the RAM is released after the window.
+      const liveSession = live;
+      endLive(true);
       endRecording();
       setStatus({ kind: "transcribing" });
       let text: string;
       try {
+        // The final pass: trim trailing silence, ride the resident server when
+        // it is alive, fall back to the one-shot CLI spawn otherwise (see
+        // transcribeFinal). Empty text means nothing to transcribe.
         text = await engine.transcribe({ wav: await current.stop() });
       } finally {
         setStatus(undefined);
       }
       if (!text) {
-        // The final pass heard nothing: digital silence decodes to empty text
-        // (verified against the engine), so this is the no-speech case.
+        // Nothing to transcribe: the trim found no sample above the sound
+        // gate, or the recording is too short for the engine to decode. This
+        // is the no-speech case - the same toast as before the live path.
         notify({ title: "No speech detected" });
         return;
       }
@@ -232,6 +663,22 @@ export default Plugin.define({
       if (!composer || !session) {
         await ctx.system.copy(text);
         notify({ title: "No session open: transcript copied to clipboard" });
+        return;
+      }
+      // A session that stopped writing - the user cleared the box, switched
+      // sessions (a tick caught it), or switched between the last tick and
+      // finish - gets NO delivery (issue #25): their clear/switch wins and the
+      // stop notice already fired. The routed-session check closes the gap a
+      // per-tick guard leaves: a switch made after the last tick would otherwise
+      // deliver into the NEW session, since the composer handle follows the
+      // route. (autoSend included for the same reason.) A race stopped writing
+      // too, but its layout logic still applies below.
+      if (
+        liveSession !== undefined &&
+        (liveSession.stopped === "empty" ||
+          liveSession.stopped === "switch" ||
+          session.key !== liveSession.sessionKey)
+      ) {
         return;
       }
       // A non-empty prompt may hold mentions or attachments, so it is left for the user to send.
@@ -246,8 +693,43 @@ export default Plugin.define({
         await client.session.prompt({ sessionID: session.id, text });
         return;
       }
-      composer.insert(text);
-      composer.focus();
+      // Where the final text lands (issue #25). An edit made BETWEEN the last
+      // tick and finish (no tick saw it) must still win: the divergence check
+      // treats it as an edit, so the repair never erases it. An UNTOUCHED
+      // LINEAR live session replaces its draft in place: the composer held
+      // baseline + draft while dictating, and what the user keeps is baseline
+      // + final - no seam between draft and final (both are the same engine on
+      // the same recording, so the replacement refines the draft rather than
+      // rewriting it). Anything else - an edited-linear session (the user
+      // typed at the end, keeping the block contiguous so the splice repairs
+      // the dictation words and the typed tail survives), a CURSOR session
+      // (issue #20) whose words form ONE contiguous, uniquely locatable block
+      // (issue #23), or a race - repairs in place when it can. Scattered
+      // placements or a block broken by an edit inside it cannot be located:
+      // the words stay exactly where they were placed, SILENTLY (user
+      // decision: the "Dictation finished" notice was removed - the words are
+      // visible and the skip needs no toast). A non-live session keeps
+      // today's insert-at-cursor behavior exactly.
+      if (liveSession) {
+        const edited =
+          liveSession.userEdited || liveSession.composer.text() !== liveSession.state.lastText;
+        if (!edited && liveSession.state.linear) {
+          liveSession.composer.setText(assembleDraft(liveSession.baseline, text));
+          liveSession.composer.focus();
+        } else {
+          const current = liveSession.composer.text();
+          const corrected = placeCorrection(current, liveSession.rendered, text);
+          if (corrected !== undefined && corrected !== current) {
+            // Skip the write when the corrections changed nothing: setText
+            // would reset the cursor for no reason.
+            liveSession.composer.setText(corrected);
+            liveSession.composer.focus();
+          }
+        }
+      } else {
+        composer.insert(text);
+        composer.focus();
+      }
     };
 
     const toggle = async (hold = false) => {
@@ -276,10 +758,32 @@ export default Plugin.define({
           label: `Listening ${formatElapsed(current.elapsed)}`,
           icon: current.heard ? "waveform" : "dash",
           tone: current.heard ? "success" : "warning",
-          title: current.heard ? "The mic hears you. Click to stop" : "No sound from the mic",
+          title: current.heard
+            ? "The mic hears you. Click to stop, Esc to cancel"
+            : "No sound from the mic. Click to stop, Esc to cancel",
           run: () => void toggle(),
         };
       },
+    });
+
+    // The visible cancel affordance (issue #14): one click discards the
+    // session - the composer returns to the baseline exactly, nothing is
+    // sent, no toast (spec #7, story 22; the palette command stays too).
+    // Shown only while recording: during the final pass the transcript
+    // still lands, so there is nothing left to cancel. Sorts after the
+    // listening pill (ties keep contribution order) and before the intro
+    // pill (order 1).
+    ctx.add(ComposerPill, {
+      id: "cancel",
+      show: (): ComposerPillView | undefined =>
+        status()?.kind === "dictating"
+          ? {
+              label: "Cancel",
+              icon: "close",
+              title: "Discard this recording - the text you had before stays",
+              run: () => discard(),
+            }
+          : undefined,
     });
 
     ctx.add(ComposerPill, {
@@ -307,20 +811,27 @@ export default Plugin.define({
       // already stopped, so here it only blocks the send. The capture phase
       // keeps the host's own Enter handler off the composer. Shift+Enter stays
       // a newline, and Enter during an IME composition commits the composition.
-      if (
-        event.key === "Enter" &&
-        !event.shiftKey &&
-        !event.ctrlKey &&
-        !event.metaKey &&
-        !event.altKey &&
-        !event.isComposing
-      ) {
+      if (plainEnter(event)) {
         if (recording || busy) {
           event.preventDefault();
           event.stopPropagation();
           if (recording) void toggle();
           return;
         }
+      }
+      // A plain Escape while recording cancels the session (issue #14):
+      // discard() restores the baseline exactly, sends nothing, toasts
+      // nothing (spec #7, story 22). Only while recording - during the final
+      // pass the transcript still lands, and any other time Escape belongs
+      // to the host (dialogs, the palette and panels close on it), so the
+      // key is never claimed outside the recording window. A push-to-talk
+      // hold is no exception: the release that follows finds no recording
+      // and no-ops (release()), so the cancelled session cannot resurrect.
+      if (plainEscape(event) && recording) {
+        event.preventDefault();
+        event.stopPropagation();
+        discard();
+        return;
       }
       if (!settings().pushToTalk) return;
       if (event.repeat || !ctx.keybinds.matches(recordCommand, event)) return;
@@ -434,15 +945,23 @@ export default Plugin.define({
         await pendingModel;
       },
 
-      // The final pass. The window's ready() gates on presence, so the
-      // missing-install case is a backstop with a readable message.
-      transcribe: async ({ wav }) => {
-        const binary = findEngine();
-        const model = findModelBundle();
-        if (binary === undefined || model === undefined)
-          throw new Error("Dictation engine or speech model missing");
-        return transcribe(wav, { binary, model, threads: parakeetThreads() });
-      },
+      // The final pass (ticket #9): trim trailing silence, ride the resident
+      // server when it is alive (a sub-second decode, not a cold CLI load),
+      // and fall back to the one-shot CLI spawn whenever the server is
+      // unavailable. The window's ready() gates on presence, so the
+      // missing-install case is a backstop with a readable message. Empty
+      // text means nothing to transcribe: the window shows the "No speech
+      // detected" toast.
+      transcribe: async ({ wav }) => transcribeFinal(wav),
+
+      // The live draft. start/stop never throw (a live hiccup must not break
+      // dictation): start returns { ok, reason? } - ok=false runs the session
+      // final-only with one toast; an utterance failure throws a readable
+      // error the window toasts once and the final pass still delivers.
+      startLiveServer: () => startLiveServer(),
+      stopLiveServer: () => stopLiveServer(),
+      transcribeUtterance: ({ samples, sampleRate }) =>
+        transcribeUtterance({ samples, sampleRate }),
     });
   },
 });

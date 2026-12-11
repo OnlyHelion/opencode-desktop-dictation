@@ -20,13 +20,13 @@ import { assertWav, HEADER_BYTES } from "./wav.ts";
 // The values that matter are only read in the main process, where `process` exists.
 const proc: NodeJS.Process | undefined = typeof process === "undefined" ? undefined : process;
 
-// Decode timeout for one final pass. The spike measured ~25-30 s worst case for
-// the 600 s recording cap on CPU (RTF ~0.04), so 120 s is generous headroom.
+// Decode timeout for one final pass. The 5-min (300 s) cap decodes in ~17 s on
+// CPU (RTF rises with length), so 120 s is generous headroom.
 const TIMEOUT_MS = 120_000;
 
 // Tar extraction gets its own timeout: the 120 s above bounds one decode pass,
 // while unpacking the ~487 MB model tarball is disk-bound and a slow disk can
-// legitimately take much longer. 600 s matches the recording cap.
+// legitimately take much longer (10 min, independent of the recording cap).
 const EXTRACTION_TIMEOUT_MS = 600_000;
 
 // Install dirs under the local app data, deliberately NOT the legacy whisper
@@ -61,17 +61,24 @@ function findIn(dir: string, binary: string): string | undefined {
     .find(isExecutable);
 }
 
-// Searches for the engine binary: the managed runtime dir first (Desktop
-// starts with a minimal PATH), then PATH itself.
-export function findEngine(): string | undefined {
-  const managed = findIn(RUNTIME_DIR, ENGINE_BINARY);
+// Searches for an engine binary: the managed runtime dir first (Desktop
+// starts with a minimal PATH), then PATH itself. Pure discovery against the
+// two search roots; exported so the live dictation server binary (a sibling
+// of sherpa-onnx-offline.exe in the same runtime) uses the same lookup.
+export function findRuntimeBinary(binary: string): string | undefined {
+  const managed = findIn(RUNTIME_DIR, binary);
   if (managed !== undefined) return managed;
   for (const dir of (proc?.env.PATH ?? "").split(path.delimiter)) {
     if (!path.isAbsolute(dir)) continue;
-    const file = path.join(dir, ENGINE_BINARY);
+    const file = path.join(dir, binary);
     if (isExecutable(file)) return file;
   }
   return undefined;
+}
+
+// The final-pass engine binary.
+export function findEngine(): string | undefined {
+  return findRuntimeBinary(ENGINE_BINARY);
 }
 
 // The fixed Parakeet TDT 0.6b v3 int8 bundle, as extracted from its tarball:

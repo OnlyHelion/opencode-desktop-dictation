@@ -7,8 +7,9 @@ import { Schema } from "effect";
 // stored whisper-era values need no migration step.
 export const Settings = Schema.Struct({
   autoSend: Schema.Boolean,
-  // Inert placeholder: live dictation is not active in this version; the row
-  // stays honest about it and the key is kept for a future remake.
+  // Live dictation: words appear in the composer while the user speaks
+  // (the gui.tsx live session). Off: the transcript arrives after the final
+  // pass.
   liveDictation: Schema.Boolean,
   pushToTalk: Schema.Boolean,
   // The chosen microphone's deviceId, or "" for the system default.

@@ -228,7 +228,7 @@ export function SettingsView(props: Props) {
       </Row>
       <Row
         title="Live dictation"
-        description="Not active yet: the transcript arrives after you stop speaking. This toggle is kept for a future live-dictation update and does nothing for now."
+        description="Show words as you speak: they land at your cursor, your edits are never undone, and the final pass refines everything when you stop."
       >
         <props.ui.Switch
           label="Live dictation"
