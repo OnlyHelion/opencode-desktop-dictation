@@ -11,6 +11,7 @@ import {
   hasNewSpeech,
   markDecoded,
   planDraftWrite,
+  spokenAfter,
   tickDecision,
   toUtteranceBytes,
   userEdited,
@@ -322,6 +323,35 @@ test("userEdited detects when the composer diverges from the dictated text", () 
   assert.equal(userEdited("base", "hello", ""), true);
   // The user deleted part of the baseline.
   assert.equal(userEdited("base", "", "bas"), true);
+});
+
+test("spokenAfter returns the words of the final transcript beyond the rendered draft", () => {
+  // Nothing rendered: everything spoken is "after".
+  assert.equal(spokenAfter("", "hello there"), "hello there");
+  // Raw fast path: the final extends the rendered text verbatim - the tail is
+  // returned raw (punctuation kept, caller trims the seam).
+  assert.equal(spokenAfter("hello", "hello world"), " world");
+  // Nothing new: the final matches the rendered draft.
+  assert.equal(spokenAfter("hello world", "hello world"), "");
+
+  // Punctuation, case and whitespace never block alignment: the appended tail
+  // is the final's raw words from the first differing word.
+  assert.equal(spokenAfter("Hello world.", "hello world, and more"), "and more");
+
+  // Mid-word continuation: the rendered draft ends on a partial word the
+  // final completes - the raw slice continues the word, never duplicates it.
+  assert.equal(spokenAfter("I like pie", "I like pies and cake"), "s and cake");
+
+  // A revised word at the seam: the revision and everything after it append
+  // (the accepted seam caveat of issue #21 - the edited text is never touched,
+  // a word or two near the seam may duplicate).
+  assert.equal(spokenAfter("I like pie", "I like rice and cake"), "rice and cake");
+
+  // A rephrase: nothing aligns, the whole final appends.
+  assert.equal(spokenAfter("the cat sat", "a cat is sitting"), "a cat is sitting");
+
+  // The final shrank below the rendered draft: nothing new to append.
+  assert.equal(spokenAfter("hello world foo", "hello world"), "");
 });
 
 test("toUtteranceBytes exposes the samples as f32 little-endian bytes", () => {

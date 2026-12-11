@@ -21,6 +21,7 @@ import {
   LIVE_TICK_MS,
   markDecoded,
   planDraftWrite,
+  spokenAfter,
   tickDecision,
   toUtteranceBytes,
   userEdited,
@@ -541,23 +542,33 @@ export default Plugin.define({
       // Edits win (issue #17, retest): if the user took over the composer
       // mid-dictation, their text stays exactly as-is - no draft replacement,
       // no auto-send. But the recording kept growing after the takeover, so
-      // the words spoken after it would otherwise be delivered nowhere: copy
-      // the FULL final transcript to the clipboard and say so. Appending it
-      // to the composer would need range-aware writes the host does not have
-      // (it would erase or scramble the user's edits), so the clipboard is
-      // the honest delivery. A tick sets `yielded` when it sees the takeover;
-      // the divergence check also catches an edit made between the last tick
-      // and finish, so a final setText can never erase it.
+      // the words spoken after it must still be delivered (issue #21, user
+      // decision): AUTO-APPEND them at the end of the user's text - they were
+      // spoken last, so the end is temporally right, and appending never
+      // touches the edited text. spokenAfter computes the seam from the
+      // transcripts (raw fast path, else word-level longest-common-prefix),
+      // with the accepted caveat that a word or two near the seam may
+      // duplicate. A tick sets `yielded` when it sees the takeover; the
+      // divergence check also catches an edit made between the last tick and
+      // finish, so this write can never erase it.
       if (
         liveSession &&
         (liveSession.yielded ||
           userEdited(liveSession.baseline, liveSession.rendered, liveSession.composer.text()))
       ) {
-        await ctx.system.copy(text);
+        const spoken = spokenAfter(liveSession.rendered, text).trim();
+        const current = liveSession.composer.text();
+        if (spoken !== "") {
+          const joiner = current === "" || /\s$/.test(current) ? "" : " ";
+          liveSession.composer.setText(current + joiner + spoken);
+        }
+        liveSession.composer.focus();
         notify({
           title: "Dictation finished",
           description:
-            "Your edits were kept. The full transcript - including words spoken after you started editing - is on the clipboard.",
+            spoken === ""
+              ? "Your edits were kept."
+              : "Your edits were kept, and the words you spoke after editing were added at the end.",
         });
         return;
       }
