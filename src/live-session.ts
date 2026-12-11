@@ -163,6 +163,18 @@ export function assembleDraft(baseline: string, draft: string): string {
 // and the appended tail to not duplicate the revised word (which would mean
 // the decode shifted, not revised).
 //
+// A word-count-changing revision ("gonna" -> "going to", a number reformat
+// like "5." -> "5.0,") breaks the positional recovery: every word after the
+// split shifts, so all of them read as revised - and the revision is stable
+// across decodes, so the draft would freeze for the rest of the session
+// (issue #24, retest 4). A word-level LCS alignment (the #22 seam's tool,
+// shared) recovers those too: when the rendered words still occur IN ORDER in
+// the fresh decode above a coverage threshold, the suffix is the decode's raw
+// tail after the last matched rendered word, with the #18 boundary rules at
+// the seam and a mid-word continuation when the rendered head ends mid-word
+// and the first fresh word strictly extends it. True rephrases (low coverage)
+// stay rejected.
+//
 // Anything else is a REVISION: this tick renders nothing and the existing
 // "final pass repairs" contract delivers the corrected text. An empty
 // rendered draft (the first decode) always extends with the whole text.
@@ -174,6 +186,8 @@ export function extendDraft(rendered: string, fresh: string): DraftGrowth {
   if (extended !== undefined) return extended;
   const recovered = recoverSingleRevision(rendered, fresh);
   if (recovered !== undefined) return recovered;
+  const aligned = recoverByWordAlignment(rendered, fresh);
+  if (aligned !== undefined) return aligned;
   return { kind: "revision" };
 }
 
@@ -319,6 +333,111 @@ function recoverSingleRevision(rendered: string, fresh: string): DraftGrowth | u
   return suffix === "" ? undefined : { kind: "extend", suffix };
 }
 
+// Coverage threshold for the LCS recovery (#24): the fraction of the rendered
+// draft's significant words that must still occur in order in the fresh decode.
+// Tuned on the fix24 probe (real-engine passage, 2 s ticks): the rephrase and
+// shrink cases that must stay rejected measure 22-67%, while real segmentation
+// revisions on a settled head measure 89-96% (the lowest accepted tick: 89.5%).
+// 75% sits between the bands, and the costs are asymmetric: a wrong reject risks
+// a PERMANENT freeze (a stable revision rejects every later tick the same way -
+// the bug), while a wrong accept only appends words after the last match, so a
+// mid-head rephrase simply waits for the final pass.
+const LCS_COVERAGE = 0.75;
+
+// LCS-based recovery (issue #24): undefined unless the rendered words still
+// occur IN ORDER in the fresh decode above the coverage threshold, or the
+// boundary is a self-validating mid-word continuation. This is what a
+// word-count-changing revision needs: "gonna" -> "going to" (one word becomes
+// two) or a number reformat ("5." -> "5.0,") shifts every following word, so
+// the positional alignment reads them all as revised - and the revision is
+// stable across decodes, so the draft would freeze for the rest of the session
+// (retest 4). The suffix is the fresh decode's raw tail after the last matched
+// rendered word (#18's boundary rules apply at the seam), or the mid-word
+// continuation when the rendered head ends mid-word and the first fresh word
+// strictly extends it. Rendered words are never rewritten: a mid-head
+// revision's extra words wait for the final pass, and a word near the seam may
+// duplicate (the #22 accepted caveat).
+function recoverByWordAlignment(rendered: string, fresh: string): DraftGrowth | undefined {
+  const renderedWords = splitWords(rendered);
+  const freshWords = splitWords(fresh);
+  const alignment = alignWords(
+    renderedWords.map((word) => word.norm),
+    freshWords.map((word) => word.norm),
+  );
+  if (alignment.matched === 0) return undefined;
+  const significant = renderedWords.filter((word) => word.norm !== "").length;
+  const coverage = alignment.matched / significant;
+
+  // Mid-word continuation at the LCS boundary (the extendBySigPrefix mappedEnd
+  // rule ported to the seam): the rendered head ends mid-word and the first
+  // fresh word STRICTLY extends that partial - the suffix continues the word,
+  // never duplicates it ("...out th" + "the cat" renders "...out the cat",
+  // never "...out th the cat"). Self-validating: a strict prefix extension is
+  // a completion, never a rephrase, so it is exempt from the coverage
+  // threshold - rejecting would freeze the draft over a partial word.
+  const partial = trailingSigRun(rendered);
+  const tail =
+    alignment.seam >= 0 && alignment.seam < freshWords.length
+      ? freshWords[alignment.seam]
+      : undefined;
+  const continuation =
+    partial !== "" &&
+    alignment.lastMatch < renderedWords.length - 1 &&
+    tail !== undefined &&
+    tail.norm.startsWith(partial) &&
+    tail.norm !== partial;
+  if (!continuation && coverage < LCS_COVERAGE) return undefined;
+  // Everything matched and nothing new: the head diverged (a prepend or a
+  // rewrite) - a revision, like #18's empty tail.
+  if (alignment.seam >= freshWords.length) return undefined;
+  if (continuation && tail !== undefined) {
+    // Slice the fresh text from the position after the partial's significant
+    // characters inside the fresh word: a mid-word join, no leading space.
+    const wordEnd =
+      alignment.seam + 1 < freshWords.length ? freshWords[alignment.seam + 1].start : fresh.length;
+    let seen = 0;
+    let cut = wordEnd;
+    for (let k = tail.start; k < wordEnd; k++) {
+      if (SIGNIFICANT.test(fresh[k])) {
+        seen += 1;
+        if (seen === partial.length) {
+          cut = k + 1;
+          break;
+        }
+      }
+    }
+    return boundarySuffix(rendered, fresh, cut, true);
+  }
+  return boundarySuffix(rendered, fresh, freshWords[alignment.seam].start, false);
+}
+
+// The #18 boundary rules for a suffix starting at a raw position in the fresh
+// decode. midWord: the position sits INSIDE a fresh word (the continuation of
+// the rendered partial) - the join is raw, never spaced. Otherwise the
+// position is a word start: when the rendered head ends on a word char the
+// tail separates with one space, unless it starts with boundary punctuation
+// (the #18 "testing, and more" rule attaches it raw); when the rendered head
+// ends in punctuation/whitespace it keeps its own, the decode's disagreeing
+// run is skipped and one space separates the new words. undefined when
+// nothing significant remains to append.
+function boundarySuffix(
+  rendered: string,
+  fresh: string,
+  from: number,
+  midWord: boolean,
+): DraftGrowth | undefined {
+  if (trailingNonSig(rendered) === "") {
+    let suffix = fresh.slice(from);
+    if (suffix !== "" && !midWord && SIGNIFICANT.test(suffix[0])) suffix = ` ${suffix}`;
+    return suffix === "" ? undefined : { kind: "extend", suffix };
+  }
+  let end = from;
+  while (end < fresh.length && !SIGNIFICANT.test(fresh[end])) end += 1;
+  let suffix = fresh.slice(end);
+  if (suffix !== "" && !/\s$/.test(rendered)) suffix = ` ${suffix}`;
+  return suffix === "" ? undefined : { kind: "extend", suffix };
+}
+
 // What one tick should write to the composer, given the temporal record and
 // the fresh decode (issue #20 reshape). The yield decision moved to the glue:
 // the tick compares the composer text with the last observed text (lastText)
@@ -383,26 +502,33 @@ export function spokenAfter(rendered: string, final: string): string {
   if (final.startsWith(rendered)) return final.slice(rendered.length);
   const renderedWords = wordsWithStart(rendered);
   const finalWords = wordsWithStart(final);
-  const seam = seamWord(renderedWords, finalWords);
-  if (seam === -1) return final;
-  if (seam >= finalWords.length) return "";
-  return final.slice(finalWords[seam].start);
+  const alignment = alignWords(
+    renderedWords.map((word) => sigOf(word.text)),
+    finalWords.map((word) => sigOf(word.text)),
+  );
+  if (alignment.seam === -1) return final;
+  if (alignment.seam >= finalWords.length) return "";
+  return final.slice(finalWords[alignment.seam].start);
 }
 
-// The index in finalWords of the first word AFTER the last matched rendered
-// word, or -1 when no rendered word matches the final at all. Longest common
+// What one word-level LCS alignment produced (shared by the #22 seam and the
+// #24 growth recovery): matched = how many rendered words the fresh text still
+// holds, lastMatch = the index of the last matched rendered word (-1 when none
+// matched), seam = the index in the fresh words of the first word AFTER the
+// last matched rendered word (-1 when nothing matched). Longest common
 // subsequence over significant-character norms: the rendered words sit in the
-// final in speech order (growth-only), so the LCS is the alignment the seam
-// needs. Punctuation-only words (empty norm) never match - they carry no
-// speech and must not anchor anything.
-function seamWord(
-  renderedWords: Array<{ text: string }>,
-  finalWords: Array<{ text: string }>,
-): number {
-  const n = renderedWords.length;
-  const m = finalWords.length;
-  const rNorm = renderedWords.map((word) => sigOf(word.text));
-  const fNorm = finalWords.map((word) => sigOf(word.text));
+// fresh text in speech order (growth-only), so the LCS is the alignment both
+// consumers need. Punctuation-only words (empty norm) never match - they
+// carry no speech and must not anchor anything.
+interface WordAlignment {
+  matched: number;
+  lastMatch: number;
+  seam: number;
+}
+
+function alignWords(rNorm: string[], fNorm: string[]): WordAlignment {
+  const n = rNorm.length;
+  const m = fNorm.length;
   // LCS length table, walked from the bottom-right up.
   const lcs: number[] = new Array((n + 1) * (m + 1)).fill(0);
   const at = (row: number, col: number) => row * (m + 1) + col;
@@ -415,13 +541,18 @@ function seamWord(
     }
   }
   // Walk the table from the top-left: a match advances both (remembering the
-  // seam), otherwise step toward the larger neighbor.
+  // seam and the last matched rendered word), otherwise step toward the
+  // larger neighbor.
   let i = 0;
   let j = 0;
+  let matched = 0;
+  let lastMatch = -1;
   let seam = -1;
   while (i < n && j < m) {
     if (rNorm[i] !== "" && rNorm[i] === fNorm[j]) {
       seam = j + 1;
+      lastMatch = i;
+      matched += 1;
       i += 1;
       j += 1;
     } else if (lcs[at(i + 1, j)] >= lcs[at(i, j + 1)]) {
@@ -430,7 +561,7 @@ function seamWord(
       j += 1;
     }
   }
-  return seam;
+  return { matched, lastMatch, seam };
 }
 
 // The whitespace-separated words of text with their raw start offsets: the

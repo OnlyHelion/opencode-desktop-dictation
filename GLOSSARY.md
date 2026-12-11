@@ -13,7 +13,7 @@ _Avoid_: recording, capture, take
 **Live draft**:
 The provisional transcript that grows while the user is still speaking. It is
 **growth-only**: the **rendered draft** is never rewritten mid-session (a
-revision waits for the **final pass**, except for the single-word recovery the
+revision waits for the **final pass**, except for the recoveries the
 **rendered draft** describes). In a **linear session** the **final pass**
 replaces the whole thing when the **dictation session** stops; in a **cursor
 session** the words stay where they were placed.
@@ -26,9 +26,12 @@ words land at the host's cursor (the end for the default flow, mid-text when
 the user clicked), and text already recorded is stable, so the user can read
 it or position their cursor against it. A fresh decode is adopted when it
 still holds the recorded words in order, ignoring punctuation, whitespace and
-case differences in the head; if it revises exactly one earlier word, that
-word stays as recorded and the decode's new words are still appended. Any
-other revision waits for the **final pass**.
+case differences in the head; if it revises earlier words but the recorded
+words still occur in order above a coverage threshold (a segmentation change
+like gonna -> going to, or a number reformat), the recorded words stay as
+recorded and the decode's new words are appended after the last recorded word
+(a word or two near the seam may duplicate). Any other revision waits for the
+**final pass**.
 _Avoid_: draft, provisional text
 
 **Baseline**:
