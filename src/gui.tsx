@@ -24,6 +24,7 @@ import {
   markDecoded,
   placeCorrection,
   planDraftWrite,
+  sessionSwitchOutcome,
   tailRms,
   textObservation,
   tickDecision,
@@ -64,9 +65,12 @@ const MODIFIERS = {
 const DECLINE_DESCRIPTION =
   "Nothing was downloaded. Start dictation again and confirm the download to continue.";
 
-// One-time notices for the issue #25 write-stops (plain, informational: no
-// variant). Each fires at most once per session: the tick returns early once
-// `stopped` is set, so a second stop reason never re-notifies.
+// One-time notices for the mid-session stops (plain, informational: no
+// variant). The clear notice (issue #25 write-stop) and the switch notice
+// (issue #31: a session switch ENDS the whole recording - user decision
+// 2026-12-11) each fire at most once per session: both stop reasons end
+// the session through the same teardown, and the tick returns early once
+// `stopped` is set.
 const STOP_EMPTY_NOTICE = "Dictation stopped because you cleared the box.";
 const STOP_SWITCH_NOTICE = "Dictation stopped because you switched sessions.";
 
@@ -112,14 +116,16 @@ interface LiveSession {
   // alone does NOT set it: it redirects inserts (issue #20). Recording,
   // buffer and the final-pass plumbing continue. Survives to finish()/discard().
   userEdited: boolean;
-  // Set once dictation stops writing to the composer for the rest of the
-  // session (issue #25): "switch" (they switched sessions - the
-  // route-following composer handle would write into the NEW session) or
-  // "race" (the user acted mid-write; a defensive net) - recording, buffer
-  // and the final pass continue for those. "empty" (the user cleared the
-  // box - deliberate silence) ENDS THE WHOLE SESSION instead (issue #26):
-  // recording cancelled, no final pass. undefined: still writing. Survives
-  // to finish()/discard().
+  // Set once dictation stops for the rest of the session. "empty" (the user
+  // cleared the box - deliberate silence, issue #26) and "switch" (they
+  // switched sessions - the route-following composer handle would write
+  // into the NEW session, issue #31: a switch ENDS the whole recording,
+  // user decision 2026-12-11) both END THE WHOLE SESSION: recording
+  // cancelled, no final pass, and discard's baseline restore is skipped (the
+  // words already rendered stay in the session they went to). "race" (the
+  // user acted mid-write; a defensive net) only stops WRITING - recording,
+  // buffer and the final pass continue for it. undefined: still writing.
+  // Survives to finish()/discard().
   stopped?: "empty" | "switch" | "race";
   // Set by endLive() so an in-flight decode never writes after finish()/cancel().
   done: boolean;
@@ -237,6 +243,24 @@ export default Plugin.define({
       discard();
     };
 
+    // Issue #31: a session switch ends the ENTIRE recording session (user
+    // decision 2026-12-11) - the session is over, not paused. Same shape as
+    // stopForClear and the same single teardown: sets the stop reason FIRST
+    // (discard's baseline restore is skipped - the words already rendered
+    // stay in the session they went to, never retracted, never re-delivered),
+    // fires the one-time notice, then discards: recording cancelled (mic
+    // tracks stopped, audio graph released), tick timer and live server
+    // stopped, follow detached, meter off, pill down - and no final pass
+    // (the recording is gone; delivering to the old session after the
+    // switch is out of scope). Both detectors call this: the meter (~100 ms
+    // - the primary detector, so the zombie mic cannot outlive the switch by
+    // more than one beat) and the decode tick (backstop).
+    const endForSwitch = (session: LiveSession) => {
+      session.stopped = "switch";
+      notify({ title: STOP_SWITCH_NOTICE });
+      discard();
+    };
+
     const startMeter = (current: Recording) => {
       const started = Date.now();
       let lastSound = 0;
@@ -248,19 +272,29 @@ export default Plugin.define({
         }
         // Issue #27: watch the composer between decode ticks so a clear stops
         // the session immediately instead of up to LIVE_TICK_MS (2 s) later.
-        // Same pure check as the tick's backstop; the session-identity guard
-        // mirrors runUtterance (a switched-away composer must not be read as
-        // "cleared" - the switch guard there owns that case).
+        // Same pure check as the tick's backstop. Issue #31: a session switch
+        // ends the whole session here too - the meter is the primary
+        // detector, because the tick's identity guard only runs when a decode
+        // RESULT arrives and with the sound gate closed (silence after the
+        // switch) none ever does. The decision is the pure seam
+        // (sessionSwitchOutcome) and must run before the text check: a switch
+        // is not an edit, and a switched-away composer must never be read as
+        // "cleared".
         const session = live;
-        if (
-          session !== undefined &&
-          session.stopped === undefined &&
-          ctx.sessions.current()?.key === session.sessionKey &&
-          textObservation(session.rendered, session.state.lastText, session.composer.text())
-            .kind === "stop-empty"
-        ) {
-          stopForClear(session);
-          return;
+        if (session !== undefined && session.stopped === undefined) {
+          if (
+            sessionSwitchOutcome(session.sessionKey, ctx.sessions.current()?.key).kind === "ended"
+          ) {
+            endForSwitch(session);
+            return;
+          }
+          if (
+            textObservation(session.rendered, session.state.lastText, session.composer.text())
+              .kind === "stop-empty"
+          ) {
+            stopForClear(session);
+            return;
+          }
         }
         if (current.level() > SOUND_LEVEL) lastSound = now;
         setStatus({ kind: "dictating", elapsed: now - started, heard: now - lastSound < HEARD_MS });
@@ -381,15 +415,14 @@ export default Plugin.define({
     // user clicked a gap (before dictation, between sessions or between
     // ticks). Keep filling (issue #25): a TEXT change (typing/deleting) no
     // longer stops dictation - the user's edit is never undone and the words
-    // keep appearing at their cursor. Two things stop writing (issue #25):
-    // switching sessions (the route-following composer handle would write
-    // into the NEW session) and a detected race - recording and the final
-    // pass still run for those. Clearing the box ENDS THE WHOLE SESSION
-    // (issue #26): the clear is a deliberate stop signal, so the recording is
-    // cancelled and there is no final pass. Errors: toast at
-    // most once per session, freeze the draft at its last good text, stop
-    // ticking (the poisoned server is never retried within the session) -
-    // the final pass still delivers the full transcript.
+    // keep appearing at their cursor; only a detected race stops WRITING
+    // (recording and the final pass still run for it). Clearing the box
+    // ENDS THE WHOLE SESSION (issue #26), and a session switch ENDS IT TOO
+    // (issue #31, user decision 2026-12-11): both are deliberate stop
+    // signals, so the recording is cancelled and there is no final pass.
+    // Errors: toast at most once per session, freeze the draft at its last
+    // good text, stop ticking (the poisoned server is never retried within
+    // the session) - the final pass still delivers the full transcript.
     const runUtterance = async (session: LiveSession, samples: Float32Array) => {
       try {
         const text = await engine.transcribeUtterance({
@@ -406,21 +439,29 @@ export default Plugin.define({
           console.log("[dictation] empty decode (last good draft kept)");
           return;
         }
-        // Writing already stopped (a clear, a session switch or a race): the
-        // user's context wins for the rest of the session. Recording, buffer
-        // and the final pass keep running.
+        // Writing already stopped (a clear, a switch or a race): the user's
+        // context wins. A clear or a switch ENDS the whole session before
+        // here (stopForClear/endForSwitch), so this also catches an in-flight
+        // decode landing after the teardown; a race only stops writing.
         if (session.stopped !== undefined) return;
-        // Session-identity guard (issue #25): the composer handle follows the
-        // route, so after a switch every write would land in the NEW session's
-        // composer. The divergence check alone cannot tell a switch (another
-        // session's text) from an edit (this session's text moved) - compare
-        // the routed session's key with the one dictation started with, and
-        // stop writing on a mismatch. This guard runs BEFORE the text
-        // observation. Delivery of the recorded words after a switch is #19
-        // territory: never write into the wrong place, no delivery magic.
-        if (ctx.sessions.current()?.key !== session.sessionKey) {
-          session.stopped = "switch";
-          notify({ title: STOP_SWITCH_NOTICE });
+        // Session-identity guard (issue #25, reshaped for issue #31): the
+        // composer handle follows the route, so after a switch every write
+        // would land in the NEW session's composer. The divergence check
+        // alone cannot tell a switch (another session's text) from an edit
+        // (this session's text moved) - the pure seam (sessionSwitchOutcome)
+        // compares the routed session's key with the one dictation started
+        // with, and a mismatch ENDS THE WHOLE RECORDING (user decision
+        // 2026-12-11): the session is over, not paused. The guard runs
+        // BEFORE the text observation - a switch is not an edit. The words
+        // already rendered stay in the session they went to; delivering them
+        // to the old session after the switch is out of scope (#19
+        // territory: never write into the wrong place, no delivery magic).
+        // The meter is the primary switch detector (~100 ms); this is the
+        // backstop for a switch between decode results.
+        if (
+          sessionSwitchOutcome(session.sessionKey, ctx.sessions.current()?.key).kind === "ended"
+        ) {
+          endForSwitch(session);
           return;
         }
         const current = session.composer.text();
@@ -760,14 +801,16 @@ export default Plugin.define({
         notify({ title: "No session open: transcript copied to clipboard" });
         return;
       }
-      // A session that stopped writing - the user cleared the box, switched
-      // sessions (a tick caught it), or switched between the last tick and
-      // finish - gets NO delivery (issue #25): their clear/switch wins and the
-      // stop notice already fired. The routed-session check closes the gap a
-      // per-tick guard leaves: a switch made after the last tick would otherwise
-      // deliver into the NEW session, since the composer handle follows the
-      // route. (autoSend included for the same reason.) A race stopped writing
-      // too, but its layout logic still applies below.
+      // A session that must not be delivered to gets NO delivery (issues
+      // #25/#31): a stop already fired its notice, and a clear or a switch
+      // now ENDS the whole recording mid-dictation (issue #31), so the
+      // stopped checks are the backstop - the session normally cannot even
+      // reach finish. The routed-session check closes the gap the detectors
+      // leave: a switch between the last meter/tick beat and the stop click
+      // would otherwise deliver into the NEW session, since the composer
+      // handle follows the route. (autoSend included for the same reason.)
+      // A race stopped writing too, but its layout logic still applies
+      // below.
       if (
         liveSession !== undefined &&
         (liveSession.stopped === "empty" ||

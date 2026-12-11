@@ -460,9 +460,9 @@ function boundarySuffix(
 // stop-empty check runs BEFORE the keep-filling path, so an empty composer
 // never receives inserts - but a box that was empty all along (nothing
 // rendered yet) is not a clear, it is just the starting point. "unchanged":
-// the text moved not at all, nothing to flag. (The session-identity guard is
-// glue, not here: it compares the routed session with the one dictation
-// started with, and must run before this check - a switch is not an edit.)
+// the text moved not at all, nothing to flag. (The session-identity check
+// runs BEFORE this one - a switch is not an edit: sessionSwitchOutcome
+// below decides it.)
 export type TextObservation = { kind: "stop-empty" } | { kind: "edited" } | { kind: "unchanged" };
 
 export function textObservation(
@@ -473,6 +473,37 @@ export function textObservation(
   if (current.trim() === "" && rendered !== "") return { kind: "stop-empty" };
   if (current !== lastText) return { kind: "edited" };
   return { kind: "unchanged" };
+}
+
+// Issue #31: what the routed-session identity check decides for a live
+// recording (user decision 2026-12-11). The composer handle follows the
+// route, so after a switch every write would land in the NEW session's
+// composer - and the old recording would be a zombie: mic hot, pill up,
+// delivery blocked, nothing said afterwards landing anywhere. A switch now
+// ENDS THE WHOLE recording session: the glue cancels the recording (mic
+// tracks stopped, audio graph released), stops the pill and live-word
+// rendering, and shows one toast. The session is over, not paused: words
+// already rendered stay in the session they went to - never retracted,
+// never re-delivered - and no final pass runs after the switch (the live
+// text stands as-is; delivering a final transcript to the old session is
+// out of scope).
+//
+// The decision is the key comparison the per-tick guard has always made
+// (SessionRef.key: unique across servers): the routed session's key
+// against the one dictation started with. Both undefined -> same (no
+// routed session at start and none now - not a switch); a divergence in
+// either direction -> ended (the routed session changed under the
+// recording, including one closing). The check must run BEFORE the text
+// observation - a switch is not an edit - and while the session is still
+// writing (stopped undefined): a session that already stopped for another
+// reason keeps that reason.
+export type SwitchOutcome = { kind: "same" } | { kind: "ended" };
+
+export function sessionSwitchOutcome(
+  startedKey: string | undefined,
+  currentKey: string | undefined,
+): SwitchOutcome {
+  return startedKey === currentKey ? { kind: "same" } : { kind: "ended" };
 }
 
 // Issue #19 (F1): recognize the late-arriving stored draft, at the tick AND

@@ -14,6 +14,7 @@ import {
   markDecoded,
   placeCorrection,
   planDraftWrite,
+  sessionSwitchOutcome,
   tailRms,
   textObservation,
   tickDecision,
@@ -513,6 +514,32 @@ test("lateDraftArrival declines once the session is no longer untouched", () => 
   // Text was already observed at a tick (lastText non-empty): the arrival
   // is not late.
   assert.equal(lateDraftArrival(false, "", "", "base", "my unsent prompt"), false);
+});
+
+// Issue #31: the routed-session identity decision for a live recording. The
+// composer handle follows the route, so a switch mid-dictation used to leave
+// a zombie - mic hot, pill up, delivery blocked, nothing said afterwards
+// landing anywhere. User decision (2026-12-11): a switch ENDS THE WHOLE
+// recording session. sessionSwitchOutcome is the pure decision both
+// detectors call (the meter - primary, ~100 ms - and the decode tick -
+// backstop), and it carries the guard's exact old semantics: SessionRef.key
+// at dictation start against the currently routed session.
+test("sessionSwitchOutcome keeps the session while the routed key is unchanged", () => {
+  // Still routed to the session dictation started with: recording continues.
+  assert.deepEqual(sessionSwitchOutcome("session-a", "session-a"), { kind: "same" });
+  // No routed session at start and none now: not a switch (the old !==
+  // comparison treated undefined === undefined as the same).
+  assert.deepEqual(sessionSwitchOutcome(undefined, undefined), { kind: "same" });
+});
+
+test("sessionSwitchOutcome ends the session once the routed key diverges", () => {
+  // Switched to a different session: the old guard's mismatch case, now
+  // ending the whole recording instead of only stopping the writes.
+  assert.deepEqual(sessionSwitchOutcome("session-a", "session-b"), { kind: "ended" });
+  // The session closed under the recording.
+  assert.deepEqual(sessionSwitchOutcome("session-a", undefined), { kind: "ended" });
+  // A session appeared after a start without one.
+  assert.deepEqual(sessionSwitchOutcome(undefined, "session-a"), { kind: "ended" });
 });
 
 test("placeCorrection splices the final transcript over a uniquely located placed block (#23)", () => {
