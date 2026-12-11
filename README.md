@@ -12,7 +12,7 @@ Windows. Recognition is fully local - [Parakeet TDT 0.6b v3](https://github.com/
 decoded by [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) at roughly 27x realtime on CPU - so
 no audio leaves your machine.
 
-![Dictating a message into the OpenCode prompt](assets/demo.gif)
+![Mock of dictating a message into the OpenCode prompt](assets/demo.gif)
 
 - No audio leaves the machine: everything runs locally on your PC.
 - Push-to-talk, live dictation and auto-send options.
