@@ -210,6 +210,20 @@ export default Plugin.define({
       }
     };
 
+    // The live path is over for this session (poison-once): mark the server
+    // down, stop the tick timer, and toast the reason exactly once - the
+    // shared `toasted` flag keeps the count at one even when the failed start
+    // and an in-flight tick fail on the same session. The last good draft
+    // stays on screen and the final pass still delivers via the CLI fallback.
+    const poisonServer = (session: LiveSession, title: string) => {
+      session.serverDown = true;
+      stopTicking(session);
+      if (!session.toasted) {
+        session.toasted = true;
+        notify({ title, variant: "error" });
+      }
+    };
+
     // Warm the resident server at session start. Inside the idle window this
     // returns instantly (reuse). A failed start means ONE clear toast (reason
     // verbatim) and a final-only session: no draft updates, no retry spam -
@@ -226,15 +240,7 @@ export default Plugin.define({
       }
       if (session.done) return;
       if (result === undefined || !result.ok) {
-        session.serverDown = true;
-        stopTicking(session);
-        if (!session.toasted) {
-          session.toasted = true;
-          notify({
-            title: result?.reason ?? "Live dictation server failed to start",
-            variant: "error",
-          });
-        }
+        poisonServer(session, result?.reason ?? "Live dictation server failed to start");
       }
     };
 
@@ -281,12 +287,7 @@ export default Plugin.define({
         // draft side is over for this session - one toast, the last good
         // draft stays on screen, and the final pass still arrives.
         if (!session.done) {
-          session.serverDown = true;
-          stopTicking(session);
-          if (!session.toasted) {
-            session.toasted = true;
-            notify({ title: err instanceof Error ? err.message : String(err), variant: "error" });
-          }
+          poisonServer(session, err instanceof Error ? err.message : String(err));
         }
       } finally {
         session.state.busy = false;
