@@ -118,18 +118,189 @@ export function userEdited(baseline: string, rendered: string, currentText: stri
   return currentText !== assembleDraft(baseline, rendered);
 }
 
-// Growth-only draft rendering (issue #17). The rendered draft is never rewritten
-// mid-session: a fresh whole-buffer decode EXTENDS it only when the decode starts
-// with exactly what is already rendered, so new words land at the end and the
-// text the user may have read (or positioned their cursor against) is stable.
-// A decode that revises earlier words is a REVISION: this tick renders nothing
-// and the existing "final pass repairs" contract delivers the corrected text.
-// An empty rendered draft (the first decode) always extends with the whole text.
+// Growth-only draft rendering (issue #17, refined for issue #18). The
+// rendered draft is never rewritten mid-session: words already rendered stay
+// exactly as they are, new words land at the end, and the text the user may
+// have read (or positioned their cursor against) is stable.
+//
+// A fresh whole-buffer decode EXTENDS the rendered draft when it still
+// contains the rendered words in order. The head comparison ignores
+// punctuation, whitespace runs and letter case: the model retro-fits those
+// while the head is still settling, and rejecting on them stalled the draft
+// for the rest of the session (issue #18 measured 2 renders in 70 s with the
+// raw comparison). The suffix is the decode's RAW tail after the rendered
+// head, so the rendered head keeps its own characters and only new words are
+// appended. Two edge cases shape the suffix:
+// - the mapped end lands mid-word (the rendered last word is a partial word
+//   the decode completes): the raw tail continues the word;
+// - the rendered head ends in punctuation the decode disagrees with: the
+//   rendered punctuation stays, the decode's disagreeing run is skipped and
+//   one space separates the new words ("hello." + "hello, world" renders
+//   "hello. world", never "hello., world").
+//
+// A decode that revises exactly ONE rendered word (a corrected mishearing or
+// a flip-flop like reviewed<->review) RECOVERS instead of blocking: the
+// revised word keeps whatever was rendered, and the decode's words beyond
+// the rendered length are appended - they are new speech. Recovery requires
+// the decode to grow in words, every other word to align 1:1 at the same
+// position (a rephrase or a segmentation shift revises more than one word),
+// and the appended tail to not duplicate the revised word (which would mean
+// the decode shifted, not revised).
+//
+// Anything else is a REVISION: this tick renders nothing and the existing
+// "final pass repairs" contract delivers the corrected text. An empty
+// rendered draft (the first decode) always extends with the whole text.
 export type DraftGrowth = { kind: "extend"; suffix: string } | { kind: "revision" };
 
 export function extendDraft(rendered: string, fresh: string): DraftGrowth {
-  if (fresh.startsWith(rendered)) return { kind: "extend", suffix: fresh.slice(rendered.length) };
+  if (rendered === "") return { kind: "extend", suffix: fresh };
+  const extended = extendBySigPrefix(rendered, fresh);
+  if (extended !== undefined) return extended;
+  const recovered = recoverSingleRevision(rendered, fresh);
+  if (recovered !== undefined) return recovered;
   return { kind: "revision" };
+}
+
+// A significant character: a letter or a digit. Punctuation, whitespace and
+// case differences are not words and never block growth.
+const SIGNIFICANT = /[\p{L}\p{N}]/u;
+
+// The significant characters of text, case-folded: what the head comparison
+// matches on.
+function sigOf(text: string): string {
+  return text.replace(/[^\p{L}\p{N}]/gu, "").toLowerCase();
+}
+
+// The trailing run of characters that are not significant ("" when the text
+// ends on a word char).
+function trailingNonSig(text: string): string {
+  let end = text.length;
+  while (end > 0 && !SIGNIFICANT.test(text[end - 1])) end -= 1;
+  return text.slice(end);
+}
+
+// The significant run at the end of the text (the partial last word).
+function trailingSigRun(text: string): string {
+  let end = text.length;
+  while (end > 0 && !SIGNIFICANT.test(text[end - 1])) end -= 1;
+  let start = end;
+  while (start > 0 && SIGNIFICANT.test(text[start - 1])) start -= 1;
+  return text.slice(start, end);
+}
+
+// The significant run of text ending at index ("" when text[index] is not
+// significant).
+function sigRunEndingAt(text: string, index: number): string {
+  if (index < 0 || index >= text.length || !SIGNIFICANT.test(text[index])) return "";
+  let start = index;
+  while (start > 0 && SIGNIFICANT.test(text[start - 1])) start -= 1;
+  return text.slice(start, index + 1);
+}
+
+// The sig-prefix extension test: undefined when the rendered head is not a
+// significant-character prefix of the decode (the caller tries recovery);
+// otherwise the extension decision.
+function extendBySigPrefix(rendered: string, fresh: string): DraftGrowth | undefined {
+  const sigRendered = sigOf(rendered);
+  if (sigRendered === "") {
+    // A rendered head with no significant characters at all: fall back to
+    // the raw test (pathological; recovery cannot reason about it).
+    return fresh.startsWith(rendered)
+      ? { kind: "extend", suffix: fresh.slice(rendered.length) }
+      : { kind: "revision" };
+  }
+  if (!sigOf(fresh).startsWith(sigRendered)) return undefined;
+  // Two-pointer walk: match the rendered head's significant characters
+  // against the decode's in order, and remember the raw position just after
+  // the last matched one.
+  let matched = 0;
+  let j = 0;
+  let mappedEnd = fresh.length;
+  while (j < fresh.length && matched < sigRendered.length) {
+    if (SIGNIFICANT.test(fresh[j])) {
+      if (fresh[j].toLowerCase() !== sigRendered[matched]) return undefined;
+      matched += 1;
+      j += 1;
+      if (matched === sigRendered.length) {
+        mappedEnd = j;
+        break;
+      }
+    } else {
+      j += 1;
+    }
+  }
+  // Mid-word continuation: the mapped end sits inside a decode word. Only a
+  // genuine completion of the rendered partial last word extends; a
+  // boundary shift ("the cats" vs "the cat sat") goes to recovery.
+  if (mappedEnd < fresh.length && SIGNIFICANT.test(fresh[mappedEnd])) {
+    if (!sigRunEndingAt(fresh, mappedEnd - 1).startsWith(trailingSigRun(rendered))) {
+      return undefined;
+    }
+    return { kind: "extend", suffix: fresh.slice(mappedEnd) };
+  }
+  // Word-boundary suffix.
+  if (trailingNonSig(rendered) === "") {
+    // The rendered head ends on a word char: keep the decode's raw tail
+    // (punctuation it adds at the boundary is preserved).
+    return { kind: "extend", suffix: fresh.slice(mappedEnd) };
+  }
+  // The rendered head ends in punctuation/whitespace the decode disagrees
+  // with: the rendered keeps its own, the decode's disagreeing run is
+  // skipped, and one space separates the new words.
+  let end = mappedEnd;
+  while (end < fresh.length && !SIGNIFICANT.test(fresh[end])) end += 1;
+  let suffix = fresh.slice(end);
+  if (suffix !== "" && !/\s$/.test(rendered)) suffix = ` ${suffix}`;
+  return { kind: "extend", suffix };
+}
+
+// One word of a draft text: its raw start position and its significant
+// characters (the alignment key).
+interface DraftWord {
+  start: number;
+  norm: string;
+}
+
+function splitWords(text: string): DraftWord[] {
+  const words: DraftWord[] = [];
+  const pattern = /\S+/g;
+  let match = pattern.exec(text);
+  while (match !== null) {
+    words.push({ start: match.index, norm: sigOf(match[0]) });
+    match = pattern.exec(text);
+  }
+  return words;
+}
+
+// Single-word-revision recovery (issue #18): undefined unless exactly one
+// rendered word was revised, the decode grows in words beyond the rendered
+// length, and the appended tail does not duplicate the revised word (a
+// duplicated tail means the decode shifted its segmentation, not that it
+// revised one word - appending would garble). The suffix is the decode's raw
+// tail from the first word beyond the rendered length, separated by one
+// space. The revised word itself is never rendered - the rendered head keeps
+// whatever it already holds.
+function recoverSingleRevision(rendered: string, fresh: string): DraftGrowth | undefined {
+  const renderedWords = splitWords(rendered);
+  const freshWords = splitWords(fresh);
+  const n = renderedWords.length;
+  const m = freshWords.length;
+  if (m <= n) return undefined; // the decode did not grow in words
+  let revision = -1;
+  for (let i = 0; i < n; i++) {
+    if (renderedWords[i].norm !== freshWords[i].norm) {
+      if (revision !== -1) return undefined; // a rephrase revises more than one word
+      revision = i;
+    }
+  }
+  if (revision === -1) return undefined; // no revision: not a recovery case
+  // The appended tail must not start with the revised word: that is the
+  // signature of a segmentation shift (the decode re-anchored around the
+  // revision), and appending it would duplicate rendered text.
+  if (freshWords[n].norm === renderedWords[revision].norm) return undefined;
+  let suffix = fresh.slice(freshWords[n].start);
+  if (suffix !== "" && !/\s$/.test(rendered)) suffix = ` ${suffix}`;
+  return suffix === "" ? undefined : { kind: "extend", suffix };
 }
 
 // What one tick should write to the composer, given the growth-only draft, the
