@@ -342,11 +342,34 @@ test("spokenAfter returns the words of the final transcript beyond the rendered 
   // a word or two near the seam may duplicate).
   assert.equal(spokenAfter("I like pie", "I like rice and cake"), "rice and cake");
 
-  // A rephrase: nothing aligns, the whole final appends.
-  assert.equal(spokenAfter("the cat sat", "a cat is sitting"), "a cat is sitting");
+  // A rephrase anchors on the last common word: only the final's tail after
+  // it appends (no duplication of the common word).
+  assert.equal(spokenAfter("the cat sat", "a cat is sitting"), "is sitting");
 
   // The final shrank below the rendered draft: nothing new to append.
   assert.equal(spokenAfter("hello world foo", "hello world"), "");
+});
+
+test("spokenAfter anchors the seam on the rendered draft's END, not its start (#22)", () => {
+  // A single early revision in the final decode must NOT dump the tail: the
+  // old longest-common-PREFIX stopped at "gonna"/"going" and appended
+  // everything from there on - most of it already on screen (retest 3 test
+  // B: "it all just got doubled up"). The word-level LCS seam anchors on
+  // rendered's LAST matched word, so only the genuinely new words append.
+  const rendered = "Alright, I'm gonna be speaking a little bit here";
+  const final = "Alright, I'm going to be speaking a little bit here and we'll see what happens";
+  assert.equal(spokenAfter(rendered, final), "and we'll see what happens");
+
+  // A revision at the rendered end: the revised word appends with its
+  // revision (the accepted seam caveat - a word near the seam may
+  // duplicate), nothing before it does.
+  assert.equal(spokenAfter("one two three", "one two fours"), "fours");
+
+  // Punctuation-only words never anchor or block the seam: stray commas are
+  // skipped on both sides and the tail starts at the next real word. (Not
+  // the raw fast path: the punctuation placement differs.)
+  assert.equal(spokenAfter("I go store", "I go , store and home"), "and home");
+  assert.equal(spokenAfter("well , ok", "well ok now"), "now");
 });
 
 test("toUtteranceBytes exposes the samples as f32 little-endian bytes", () => {
