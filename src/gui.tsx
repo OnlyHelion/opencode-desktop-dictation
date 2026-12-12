@@ -23,6 +23,7 @@ import {
   type LiveSessionState,
   LIVE_TICK_MS,
   markDecoded,
+  mergeWithDraft,
   placeCorrection,
   planDraftWrite,
   sessionSwitchOutcome,
@@ -958,11 +959,16 @@ export default Plugin.define({
           }
           liveSession.composer.focus();
         } else if (!edited && liveSession.state.linear) {
-          liveSession.composer.setText(assembleDraft(liveSession.baseline, text));
+          // Merge rescues trailing words the final decode dropped (#16
+          // residual): the draft holds what was spoken, the final holds the
+          // corrections - the merge keeps both.
+          const merged = mergeWithDraft(liveSession.rendered, text);
+          liveSession.composer.setText(assembleDraft(liveSession.baseline, merged));
           liveSession.composer.focus();
         } else {
           const current = liveSession.composer.text();
-          const corrected = placeCorrection(current, liveSession.rendered, text);
+          const merged = mergeWithDraft(liveSession.rendered, text);
+          const corrected = placeCorrection(current, liveSession.rendered, merged);
           if (corrected !== undefined && corrected !== current) {
             // Skip the write when the corrections changed nothing: setText
             // would reset the cursor for no reason.

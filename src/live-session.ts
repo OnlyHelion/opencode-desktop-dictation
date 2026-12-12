@@ -564,6 +564,39 @@ export function planDraftWrite(rendered: string, fresh: string): DraftWrite {
   return { kind: "append", suffix: growth.suffix };
 }
 
+// Merge the live draft's trailing words into the final transcript when the
+// final decode is shorter (#16 residual: the engine's context-dependent
+// sensitivity floor drops marginal trailing words during the final decode,
+// so a word the live draft captured can vanish when setText replaces the
+// draft with the final). The merge keeps the final's corrections (punctuation,
+// case, resegmentation) and appends only the words the draft holds beyond
+// the final: when the final's significant characters (letters/digits, case-
+// folded, punctuation and whitespace ignored - the same comparison extendDraft
+// uses) are a prefix of the draft's, the draft extends it and the raw tail
+// after the final's last matched character is appended with one separating
+// space. Anything else (the final reworded, the draft is not an extension,
+// equal content) returns the final unchanged - the merge never overrides a
+// decode that disagrees with the draft, it only rescues dropped tails.
+export function mergeWithDraft(draft: string, final: string): string {
+  if (draft === "" || final === "") return final || draft;
+  const sigFinal = sigOf(final);
+  const sigDraft = sigOf(draft);
+  if (!sigDraft.startsWith(sigFinal)) return final;
+  if (sigDraft === sigFinal) return final;
+  // Walk the draft's significant characters until the final's are exhausted;
+  // j lands just past the final's last matched character.
+  let matched = 0;
+  let j = 0;
+  while (j < draft.length && matched < sigFinal.length) {
+    if (SIGNIFICANT.test(draft[j])) matched += 1;
+    j += 1;
+  }
+  const trailing = draft.slice(j).trimStart();
+  if (trailing === "") return final;
+  const needsSpace = !/\s$/.test(final);
+  return final + (needsSpace ? " " : "") + trailing;
+}
+
 // What one composer.insert() did (issue #20): the insert is a pure splice at
 // the host's cursor (it never deletes), so the text before and after it
 // account for the write. "race": the length did not grow by exactly the

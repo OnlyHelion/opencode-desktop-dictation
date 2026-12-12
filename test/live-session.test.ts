@@ -13,6 +13,7 @@ import {
   joinWithSpace,
   lateDraftArrival,
   markDecoded,
+  mergeWithDraft,
   placeCorrection,
   planDraftWrite,
   sessionSwitchOutcome,
@@ -454,6 +455,40 @@ test("planDraftWrite appends through the #18 growth paths", () => {
     kind: "append",
     suffix: " about an hour",
   });
+});
+
+// The final-pass merge (#16 residual): the engine's context-dependent floor
+// drops marginal trailing words during the final decode, so a word the live
+// draft captured can vanish when setText replaces the draft with the final.
+// The merge rescues the dropped tail while keeping the final's corrections.
+test("mergeWithDraft rescues trailing words the final decode dropped", () => {
+  // The final lost the last word: append it from the draft.
+  assert.equal(
+    mergeWithDraft("I want to go to the store", "I want to go to the"),
+    "I want to go to the store",
+  );
+  // Multiple dropped words: the whole tail is appended.
+  assert.equal(mergeWithDraft("call me back tonight", "call me"), "call me back tonight");
+  // The final keeps its punctuation; the tail appends after it.
+  assert.equal(mergeWithDraft("hello world", "hello,"), "hello, world");
+});
+
+test("mergeWithDraft leaves the final untouched when it is not shorter", () => {
+  // Equal content: no merge.
+  assert.equal(mergeWithDraft("hello world", "hello world"), "hello world");
+  // The final has more words (the draft was truncated): the final wins.
+  assert.equal(mergeWithDraft("hello", "hello world"), "hello world");
+  // The final reworded (not a prefix): the final wins, no merge.
+  assert.equal(mergeWithDraft("I want to go", "I am going"), "I am going");
+});
+
+test("mergeWithDraft handles empty inputs", () => {
+  // Empty draft: the final stands.
+  assert.equal(mergeWithDraft("", "hello"), "hello");
+  // Empty final with a draft: the draft stands (nothing was decoded).
+  assert.equal(mergeWithDraft("hello", ""), "hello");
+  // Both empty: empty.
+  assert.equal(mergeWithDraft("", ""), "");
 });
 
 // The post-insert accounting (issue #20): composer.insert() is a pure splice
