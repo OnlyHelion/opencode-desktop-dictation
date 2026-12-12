@@ -36,10 +36,10 @@ Latest from the default branch:
 opencode plugin add github:OnlyHelion/opencode-voice-dictation
 ```
 
-Or a pinned release - name the git tag of the version you want (the newest is `v0.6.1`):
+Or a pinned release - name the git tag of the version you want (the newest is `v0.6.2`):
 
 ```bash
-opencode plugin add github:OnlyHelion/opencode-voice-dictation#v0.6.1
+opencode plugin add github:OnlyHelion/opencode-voice-dictation#v0.6.2
 ```
 
 Both stay on the version they installed until you run `opencode plugin update`. To move with the
