@@ -81,10 +81,14 @@ const MAX_UTTERANCE_SECONDS = MAX_SECONDS + 60;
 const MODEL_TYPE = "nemo_transducer";
 
 // Trailing-silence pad kept when trimming before the final decode (ticket
-// #9): long enough to protect a soft word ending from the cut - the proven
-// whisper-era value. The threshold is SOUND_LEVEL, the same gate the live
-// ticks use (see recorder.ts).
-const SILENCE_PAD_MS = 300;
+// #9): long enough to protect a soft word ending from the cut. Raised from
+// 300 ms (the proven whisper-era value) to 600 ms: the #16 diagnosis
+// measured that trimTrailingSilence cuts a trailing word whose every sample
+// peaks at or below SOUND_LEVEL when the pad is only 300 ms, and 600 ms
+// recovers that marginal band (ledger: "pad 300->600 ms recovers that
+// level"). The threshold is SOUND_LEVEL, the same gate the live ticks use
+// (see recorder.ts).
+const SILENCE_PAD_MS = 600;
 
 // The live server binary, found the same way as the CLI engine (managed
 // runtime dir first, then PATH).
