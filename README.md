@@ -85,7 +85,8 @@ Open **Settings → Dictation**.
   from the audio.
 - Recordings stop at 5 minutes. The engine decodes audio reliably up to roughly 400 s (395 s decodes;
   405 s crashes), so the cap keeps every recording inside what the model handles. A full 5-minute
-  recording decodes in roughly 18 s worst case on CPU; the final pass has a 120 s timeout. Engine
+  recording decodes in roughly 18 s worst case on CPU (the ~27x realtime figure above is the
+  typical rate); the final pass has a 120 s timeout. Engine
   failures (crash, timeout, missing install) surface as toast messages quoting the failure.
 - Digital silence decodes to empty text, which shows as a **No speech detected** toast instead of garbage.
 - Recordings pass through a fixed x8 input gain before transcription, so the engine's effective sensitivity
