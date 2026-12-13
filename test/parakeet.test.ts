@@ -131,32 +131,38 @@ test("builds the verified sherpa-onnx-offline flag set", () => {
 
 test("modelFilesIn joins the four bundle files under a directory", () => {
   // The four paths travel together as one ModelBundle; the join is pure, so
-  // the composition is testable without a model install.
-  assert.deepEqual(modelFilesIn("C:\\models"), {
-    tokens: "C:\\models\\tokens.txt",
-    encoder: "C:\\models\\encoder.int8.onnx",
-    decoder: "C:\\models\\decoder.int8.onnx",
-    joiner: "C:\\models\\joiner.int8.onnx",
+  // the composition is testable without a model install. The expected paths
+  // are built with path.join (the same ambient module the code uses) so the
+  // pin holds on every platform CI runs on - Windows literals would only
+  // pass on Windows.
+  const dir = "models";
+  assert.deepEqual(modelFilesIn(dir), {
+    tokens: path.join(dir, "tokens.txt"),
+    encoder: path.join(dir, "encoder.int8.onnx"),
+    decoder: path.join(dir, "decoder.int8.onnx"),
+    joiner: path.join(dir, "joiner.int8.onnx"),
   });
 });
 
 test("a ModelBundle spreads into the engine args as one", () => {
   // The spread happens in one place (transcribe); this pins the composition:
-  // bundle fields + threads + wav produce the verified flag set.
+  // bundle fields + threads + wav produce the verified flag set. Expected
+  // paths built with path.join, as above.
+  const dir = "models";
   const args = buildEngineArgs({
-    ...modelFilesIn("C:\\models"),
+    ...modelFilesIn(dir),
     threads: 4,
-    wav: "C:\\tmp\\recording.wav",
+    wav: "recording.wav",
   });
   assert.deepEqual(args, [
     "--print-args=false",
-    "--tokens=C:\\models\\tokens.txt",
-    "--encoder=C:\\models\\encoder.int8.onnx",
-    "--decoder=C:\\models\\decoder.int8.onnx",
-    "--joiner=C:\\models\\joiner.int8.onnx",
+    `--tokens=${path.join(dir, "tokens.txt")}`,
+    `--encoder=${path.join(dir, "encoder.int8.onnx")}`,
+    `--decoder=${path.join(dir, "decoder.int8.onnx")}`,
+    `--joiner=${path.join(dir, "joiner.int8.onnx")}`,
     "--model-type=nemo_transducer",
     "--num-threads=4",
-    "C:\\tmp\\recording.wav",
+    "recording.wav",
   ]);
 });
 
