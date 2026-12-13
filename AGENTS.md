@@ -67,7 +67,7 @@ When something fails in Desktop (a toast, no transcript, a layout bug), read
 
 ### Issue tracker
 
-GitHub Issues on `OnlyHelion/opencode-voice-dictation` (the project's own repo; migrated from the fork 2026-12-10, spec = issue #1). `origin` is the new repo, but bare `gh` here still resolves to the old fork, so always pass `--repo OnlyHelion/opencode-voice-dictation` explicitly. See `docs/agents/issue-tracker.md`. Active work: v0.7.0 (macOS support) - awaiting community Mac hand-checks; the risk register lives in docs/ledgers/macos-support.md.
+GitHub Issues on `OnlyHelion/opencode-voice-dictation` (the project's own repo; migrated from the fork 2026-12-10, spec = issue #1). `origin` is the new repo, but bare `gh` here still resolves to the old fork, so always pass `--repo OnlyHelion/opencode-voice-dictation` explicitly. See `docs/agents/issue-tracker.md`. Active work: v0.7.0 (macOS support) - awaiting community Mac hand-checks; the risk register ships in the v0.7.0 release notes.
 
 ### Triage labels
 
