@@ -9,15 +9,16 @@
 // decode settles, transcribeFinal turns the server into an idle RESIDENT -
 // it stays warm ~120 s for the next session (which then starts instantly on
 // the same process) and auto-stops after the window, releasing the RAM.
-// A PowerShell pipe-watchdog proves the server dies with the app even when
-// main is hard-killed (orphan-proofing), and a failing server is poisoned
-// once per session: one toast, the session runs final-only or on its last
-// good draft, and the final pass still delivers via the CLI fallback.
+// A platform watchdog (a PowerShell pipe on Windows, a FIFO + /bin/sh on
+// macOS) proves the server dies with the app even when main is hard-killed
+// (orphan-proofing), and a failing server is poisoned once per session: one
+// toast, the session runs final-only or on its last good draft, and the
+// final pass still delivers via the CLI fallback.
 //
 // The window never sees the protocol: it sends the f32 LE sample bytes plus
 // the rate over Ipc, and the frame is built here.
 
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
@@ -32,7 +33,6 @@ import {
   parakeetThreads,
   transcribe,
   type ModelBundle,
-  type PlatformProfile,
 } from "./parakeet.ts";
 import { SOUND_LEVEL } from "./recorder.ts";
 import { HEADER_BYTES, MAX_SECONDS, SAMPLE_RATE, trimTrailingSilence } from "./wav.ts";
@@ -134,26 +134,6 @@ export function parseUtteranceReply(reply: string): string {
   if (typeof field !== "string")
     throw new Error("Live dictation server result text is not a string");
   return field.trim();
-}
-
-// TEMPORARY: the macOS live gate (ticket #39, removed by #40). Live
-// dictation needs the resident server's orphan guard, and the guard is the
-// PowerShell pipe watchdog - which silently fails on POSIX, so shipping
-// macOS live now would reopen the orphan hole (a hard-killed app could
-// leave the server running). #40 ports the watchdog (FIFO + /bin/sh) and
-// deletes this gate: the removal is this function plus its one call site in
-// startLiveServer(). The reason is the one honest sentence the user gets:
-// the window toasts it under the shared "Live dictation stopped" title and
-// runs the session final-only - the CLI fallback still delivers the
-// transcript, so "dictation still works" is what the user gets, not a
-// platitude.
-const LIVE_MACOS_REASON =
-  "Live dictation is not yet available on macOS. Dictation still works: the transcript arrives when you stop.";
-
-// Pure decision (tested): darwin gates with the honest reason; Windows and
-// every other profile return undefined and live starts exactly as today.
-export function liveStartGate(profile: PlatformProfile): StartResult | undefined {
-  return profile.isDarwin ? { ok: false, reason: LIVE_MACOS_REASON } : undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -494,6 +474,13 @@ function retireWatchdog(pipeServer: net.Server): void {
 }
 
 function spawnWatchdog(serverPid: number, request: WatchdogRequest): void {
+  // The platform branch (ticket #40): darwin gets the FIFO + /bin/sh guard
+  // below; every other profile keeps the named-pipe + PowerShell guard here,
+  // byte-identical. The fact comes from the profile - no other platform read.
+  if (hostProfile.isDarwin) {
+    spawnFifoWatchdog(serverPid, request);
+    return;
+  }
   const pipeName = "opencode-dictation-" + randomUUID();
   const pipeServer = net.createServer();
   pipeServer.on("error", () => {
@@ -555,6 +542,11 @@ function spawnWatchdog(serverPid: number, request: WatchdogRequest): void {
 // watchdog that has not connected yet sees the disarmed flag when it does
 // and gets an immediate disarm, so it can never fire on a stale pid.
 function disarmWatchdog(): void {
+  // The platform branch (ticket #40): the FIFO guard has its own disarm.
+  if (hostProfile.isDarwin) {
+    disarmFifoWatchdog();
+    return;
+  }
   if (watchdog === undefined) return;
   watchdog.disarmed = true;
   if (watchdog.conn !== undefined) {
@@ -563,6 +555,178 @@ function disarmWatchdog(): void {
     } catch {
       // ignore
     }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Orphan-proofing on macOS (ticket #40): the FIFO liveness watchdog, the
+// /bin/sh mirror of the named-pipe guard above. Same guarantee, POSIX
+// mechanism: main holds a FIFO's write end for the resident server's
+// lifetime; an /bin/sh child blocks reading it. Main's death - graceful,
+// crash, hard kill, any cause - closes the write end; the read ends with EOF
+// and the child kills the engine pid, so the engine can never outlive the
+// app (story 19). Normal engine deaths disarm it first (the same call sites
+// as the pipe guard), so it only ever fires when main is gone. The reader
+// never opens the FIFO itself - main opens the read end and hands it over as
+// the child's stdin - so the EOF guarantee holds from the first moment the
+// child exists, with no window in which main could die before the read end
+// does. Covers the RESIDENT LIVE SERVER only: the one-shot CLI engine stays
+// bounded by its decode timeout, matching Windows.
+// ---------------------------------------------------------------------------
+
+interface FifoWatchdog {
+  // The temp dir holding the FIFO, removed when the guard is retired.
+  dir: string;
+  // The FIFO itself, unlinked when the guard is retired (the temp dirs must
+  // not leak).
+  fifo: string;
+  // Main's write end, held open for the server's lifetime: main's death is
+  // the EOF that fires the guard.
+  writeFd: number;
+  // The read end, handed to the child as stdin. Main keeps its copy until
+  // the child exits (the fd number must not be reused under the child before
+  // it dups it), then closes it with the rest.
+  readFd: number;
+  proc: ChildProcess;
+  disarmed: boolean;
+}
+
+let fifoWatchdog: FifoWatchdog | undefined;
+
+// The macOS watchdog script, embedded per spawn (/bin/sh -c). It blocks
+// reading the FIFO main handed it as stdin: a "disarm" line -> exit clean;
+// EOF (main gone, any cause) -> kill -9 the engine pid and exit. The POSIX
+// mirror of watchdogScript above, line for line in semantics: the same
+// disarm match, the same conservative exit-0-after-kill, and the same
+// never-fire-on-a-live-app guarantee (normal deaths disarm first, so the
+// guard can never fire on a recycled pid).
+function fifoWatchdogScript(serverPid: number): string {
+  return [
+    "while IFS= read -r line; do",
+    '  case "$line" in',
+    "    *disarm*) exit 0 ;;",
+    "  esac",
+    "done",
+    `kill -9 ${serverPid} 2>/dev/null`,
+    "exit 0",
+  ].join("\n");
+}
+
+// Best-effort cleanup of a guard's resources: close both ends, unlink the
+// FIFO, remove the temp dir. Never throws - a leaked temp dir is a minor
+// wart the OS reclaims, and dictation staying up matters far more.
+function retireFifoResources(
+  dir: string | undefined,
+  fifo: string | undefined,
+  writeFd: number | undefined,
+  readFd: number | undefined,
+): void {
+  if (writeFd !== undefined) {
+    try {
+      fs.closeSync(writeFd);
+    } catch {
+      // ignore
+    }
+  }
+  if (readFd !== undefined) {
+    try {
+      fs.closeSync(readFd);
+    } catch {
+      // ignore
+    }
+  }
+  if (fifo !== undefined) {
+    try {
+      fs.unlinkSync(fifo);
+    } catch {
+      // ignore
+    }
+  }
+  if (dir !== undefined) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+}
+
+// Retire the guard whose resources these are: drop the reference and clean
+// up. Identity-checked so a stale exit handler can never clean up a NEWER
+// guard's resources (every engine spawn gets its own watchdog) - the same
+// discipline as retireWatchdog above.
+function retireFifoWatchdog(guard: FifoWatchdog): void {
+  if (fifoWatchdog !== guard) return;
+  fifoWatchdog = undefined;
+  retireFifoResources(guard.dir, guard.fifo, guard.writeFd, guard.readFd);
+}
+
+// Creates the FIFO, opens both ends and spawns the /bin/sh reader. Any
+// failure forgoes the guard and keeps dictation running - the same graceful
+// degradation as the pipe-error path above: a watchdog hiccup must never
+// break a live session.
+function spawnFifoWatchdog(serverPid: number, request: WatchdogRequest): void {
+  // A fast restart can land here while the previous guard's reader is still
+  // exiting (killSlot disarmed it, but its exit handler is async): retire
+  // any stale guard first so its fds and FIFO do not leak. The stale reader
+  // drains the buffered disarm line after the write end closes (a FIFO
+  // buffer survives the writer) and still exits clean - it never kills.
+  if (fifoWatchdog !== undefined) retireFifoWatchdog(fifoWatchdog);
+  let dir: string | undefined;
+  let fifo: string | undefined;
+  let writeFd: number | undefined;
+  let readFd: number | undefined;
+  try {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-dictation-"));
+    fifo = path.join(dir, "watchdog.fifo");
+    // mkfifo is a base-system macOS binary (like /usr/bin/tar and sysctl);
+    // the bare name resolves on Desktop's system PATH. Missing or failing:
+    // the catch below forgoes the guard.
+    const made = spawnSync("mkfifo", [fifo], { stdio: "ignore" });
+    if (made.error !== undefined || made.status !== 0) throw new Error("mkfifo failed");
+    // Main holds the write end for the server's lifetime. O_NONBLOCK: a
+    // write-only open of a FIFO blocks until a reader shows up, and the
+    // reader does not exist yet.
+    writeFd = fs.openSync(fifo, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK);
+    // The read end, opened now - it succeeds immediately because the write
+    // end above is already open. The child gets it as stdin (below), so the
+    // reader never opens the FIFO itself.
+    readFd = fs.openSync(fifo, fs.constants.O_RDONLY);
+    if (request.cancelled) {
+      // The start this watchdog would protect is already over: do not spawn
+      // a reader that nothing will ever disarm.
+      retireFifoResources(dir, fifo, writeFd, readFd);
+      return;
+    }
+    const script = fifoWatchdogScript(serverPid);
+    const proc = spawn("/bin/sh", ["-c", script], { stdio: [readFd, "ignore", "ignore"] });
+    const guard: FifoWatchdog = { dir, fifo, writeFd, readFd, proc, disarmed: false };
+    fifoWatchdog = guard;
+    proc.on("error", () => retireFifoWatchdog(guard));
+    // The reader exits when it disarms (normal) or after it fires (main is
+    // gone; this handler then never runs and the OS cleans up). Either way
+    // the FIFO can go.
+    proc.on("exit", () => retireFifoWatchdog(guard));
+  } catch {
+    // Best effort: a FIFO hiccup costs the orphan guard, not dictation.
+    retireFifoResources(dir, fifo, writeFd, readFd);
+  }
+}
+
+// Disarm the FIFO guard (normal engine death): write the disarm line so the
+// reader exits WITHOUT killing. Mirrors disarmWatchdog above: the flag makes
+// a second disarm a no-op, and the line sits in the FIFO buffer until the
+// reader gets to it - a reader that starts late still sees it and exits
+// clean, so the guard can never fire on a recycled pid.
+function disarmFifoWatchdog(): void {
+  const current = fifoWatchdog;
+  if (current === undefined || current.disarmed) return;
+  current.disarmed = true;
+  try {
+    fs.writeSync(current.writeFd, "disarm\n");
+  } catch {
+    // The reader is already gone (it exited before the disarm): nothing left
+    // to protect; the exit handler retires the guard.
   }
 }
 
@@ -629,18 +793,6 @@ function killSlot(): void {
 // spawn, ready, connect) with the orphan-proofing watchdog armed from the
 // first moment the process exists.
 export async function startLiveServer(): Promise<StartResult> {
-  // The temporary macOS gate (ticket #39): darwin never spawns the resident
-  // server - one honest reason, and the window's poison-once path (shared
-  // with every failure below) turns it into a final-only session whose
-  // final pass rides the CLI fallback. startFailure + poisoned are set like
-  // every failure path, so even a tick that beats the warm-up quotes the
-  // same honest reason.
-  const gated = liveStartGate(hostProfile);
-  if (gated !== undefined) {
-    startFailure = gated.reason;
-    poisoned = true;
-    return gated;
-  }
   // A new session: the previous session's poison does not carry over (a NEW
   // session may retry - poison is per-session, per the ticket).
   poisoned = false;

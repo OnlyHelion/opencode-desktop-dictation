@@ -216,8 +216,9 @@ const DictationIpc = Ipc.define({
 export default Plugin.define({
   // Windows and macOS only (spec #35): both platforms are profile-driven
   // (src/parakeet.ts - dirs, binaries, runtime asset, tar, cores, kill
-  // signal); Linux stays excluded. Live dictation on macOS is gated on the
-  // main side until the watchdog port (#40).
+  // signal); Linux stays excluded. Live dictation runs on both (the
+  // orphan guard is platform-specific: a pipe watchdog on Windows, a FIFO
+  // watchdog on macOS - src/live-server.ts).
   os: ["windows", "macos"],
   stores: {
     settings: Store.global(Settings, DEFAULT_SETTINGS),
