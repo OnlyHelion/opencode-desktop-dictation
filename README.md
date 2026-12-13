@@ -24,8 +24,8 @@ no audio leaves your machine.
 - Windows 10 version 1803 or later, or macOS 11 or later (Apple Silicon or Intel) - the system
   `tar` unpacks the downloads, and macOS always ships `/usr/bin/tar`
 - OpenCode Desktop 2.2.5 or later
-- Nothing else: on first dictation the sherpa-onnx runtime (roughly 27-34 MB by platform and
-  architecture) and the Parakeet speech model (~465 MB) are each downloaded once behind a
+- Nothing else: on first dictation the sherpa-onnx runtime (roughly 28-34 MB by platform and
+  architecture) and the Parakeet speech model (~487 MB) are each downloaded once behind a
   confirmation dialog, checksum-verified against the release's reported digest, and extracted
   into the plugin's per-user app data: `%LOCALAPPDATA%\opencode-dictation` on Windows or
   `~/Library/Application Support/opencode-dictation` on macOS, each with a `sherpa` (runtime)
@@ -39,7 +39,7 @@ Latest from the default branch:
 opencode plugin add github:OnlyHelion/opencode-voice-dictation
 ```
 
-Or a pinned release - name the git tag of the version you want (the newest is `v0.7.0`):
+Or a pinned release - name the git tag of the version you want ([all releases](https://github.com/OnlyHelion/opencode-voice-dictation/releases); the newest is `v0.7.0`):
 
 ```bash
 opencode plugin add github:OnlyHelion/opencode-voice-dictation#v0.7.0
@@ -92,6 +92,9 @@ Open **Settings → Dictation**.
   floor depends on the surrounding audio.
 - Engine memory scales with recording length (a bounded high-water mark; worst case around 7-8 GB peak
   on near-cap decodes) and is released within about two minutes of idle, stop or cancel.
+- If OpenCode is hard-killed or crashes, a watchdog (a named pipe on Windows, a FIFO on macOS) kills
+  the live server's engine with it - no orphan process holding RAM. The one-shot CLI engine is
+  bounded by its decode timeout instead.
 
 ## Live dictation
 
