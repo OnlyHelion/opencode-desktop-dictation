@@ -1,10 +1,12 @@
 // The dictation engine: sherpa-onnx running the Parakeet TDT 0.6b v3 model.
-// Windows-only. The engine is a spawned subprocess (sherpa-onnx-offline.exe),
-// never a native module: the packaging rules forbid install scripts and
-// OpenCode installs the plugin from Git. One CLI invocation per dictation
-// transcribes the whole recording; its JSON result's text field is the
-// transcript. Downloads (runtime + model bundle) are verified against the
-// release API's reported size and sha256 before use.
+// Windows and macOS (spec #35): the engine is a spawned subprocess (the
+// profile's engine binary - sherpa-onnx-offline on macOS, sherpa-onnx-
+// offline.exe on Windows), never a native module: the packaging rules
+// forbid install scripts and OpenCode installs the plugin from Git. One CLI
+// invocation per dictation transcribes the whole recording; its JSON
+// result's text field is the transcript. Downloads (runtime + model bundle)
+// are verified against the release API's reported size and sha256 before
+// use.
 
 import { execSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -37,7 +39,9 @@ const RUNTIME_RELEASE = "v2.0.4";
 // The one home for every value that differs between Windows and macOS
 // (spec #35, ticket #36): the install dirs, the engine and live-server
 // binary names, the runtime asset per platform and arch, the extraction
-// tool, the physical-cores detection command and the engine kill signal.
+// tool, the physical-cores detection command, the engine kill signal and
+// the platform fact itself (isDarwin - ticket #39's live gate keys on it,
+// so no consumer ever compares a platform string outside this profile).
 // Pure - explicit inputs only, no ambient reads; the glue (hostProfile)
 // reads process/os/env once and passes the values in. darwin is the only
 // alternative profile: every other platform - including the window
@@ -53,6 +57,11 @@ export interface PlatformProfileInputs {
 }
 
 export interface PlatformProfile {
+  // The platform fact every other value derives from. Main-side glue asks
+  // this instead of reading process.platform itself (the window sandbox
+  // has no process and keeps the Windows default - false - like every
+  // other value here).
+  isDarwin: boolean;
   // Install dirs under the per-user app data, deliberately NOT the legacy
   // whisper runtime dir (... \opencode-dictation\bin), so post-hand-check
   // cleanup of legacy files cannot touch the new install.
@@ -84,6 +93,7 @@ export function platformProfile(inputs: PlatformProfileInputs): PlatformProfile 
     // inputs are ignored here.
     const appData = join(homeDir, "Library", "Application Support", "opencode-dictation");
     return {
+      isDarwin: true,
       runtimeDir: join(appData, "sherpa"),
       modelsDir: join(appData, "models"),
       engineBinary: "sherpa-onnx-offline",
@@ -96,6 +106,7 @@ export function platformProfile(inputs: PlatformProfileInputs): PlatformProfile 
   }
   const appData = join(localAppData ?? join(homeDir, "AppData", "Local"), "opencode-dictation");
   return {
+    isDarwin: false,
     runtimeDir: join(appData, "sherpa"),
     modelsDir: join(appData, "models"),
     engineBinary: "sherpa-onnx-offline.exe",

@@ -287,6 +287,7 @@ const DARWIN_INPUTS = {
 
 test("the win32 x64 profile is exactly the Windows install the plugin ships today", () => {
   assert.deepEqual(platformProfile(WIN_INPUTS), {
+    isDarwin: false,
     runtimeDir: "C:\\Users\\tester\\AppData\\Local\\opencode-dictation\\sherpa",
     modelsDir: "C:\\Users\\tester\\AppData\\Local\\opencode-dictation\\models",
     engineBinary: "sherpa-onnx-offline.exe",
@@ -301,6 +302,7 @@ test("the win32 x64 profile is exactly the Windows install the plugin ships toda
 
 test("the win32 arm64 profile differs from x64 only in the runtime asset", () => {
   assert.deepEqual(platformProfile({ ...WIN_INPUTS, arch: "arm64" }), {
+    isDarwin: false,
     runtimeDir: "C:\\Users\\tester\\AppData\\Local\\opencode-dictation\\sherpa",
     modelsDir: "C:\\Users\\tester\\AppData\\Local\\opencode-dictation\\models",
     engineBinary: "sherpa-onnx-offline.exe",
@@ -315,6 +317,7 @@ test("the win32 arm64 profile differs from x64 only in the runtime asset", () =>
 
 test("the darwin arm64 profile installs under Application Support, no .exe names", () => {
   assert.deepEqual(platformProfile(DARWIN_INPUTS), {
+    isDarwin: true,
     runtimeDir: "/Users/tester/Library/Application Support/opencode-dictation/sherpa",
     modelsDir: "/Users/tester/Library/Application Support/opencode-dictation/models",
     engineBinary: "sherpa-onnx-offline",
@@ -328,6 +331,7 @@ test("the darwin arm64 profile installs under Application Support, no .exe names
 
 test("the darwin x64 profile differs from arm64 only in the runtime asset", () => {
   assert.deepEqual(platformProfile({ ...DARWIN_INPUTS, arch: "x64" }), {
+    isDarwin: true,
     runtimeDir: "/Users/tester/Library/Application Support/opencode-dictation/sherpa",
     modelsDir: "/Users/tester/Library/Application Support/opencode-dictation/models",
     engineBinary: "sherpa-onnx-offline",
@@ -373,4 +377,5 @@ test("an undefined platform keeps the Windows profile (the sandbox has no proces
   });
   assert.equal(profile.engineBinary, "sherpa-onnx-offline.exe");
   assert.equal(profile.runtimeDir, "C:\\Users\\tester\\AppData\\Local\\opencode-dictation\\sherpa");
+  assert.equal(profile.isDarwin, false);
 });

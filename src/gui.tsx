@@ -214,7 +214,11 @@ const DictationIpc = Ipc.define({
 });
 
 export default Plugin.define({
-  os: ["windows"],
+  // Windows and macOS only (spec #35): both platforms are profile-driven
+  // (src/parakeet.ts - dirs, binaries, runtime asset, tar, cores, kill
+  // signal); Linux stays excluded. Live dictation on macOS is gated on the
+  // main side until the watchdog port (#40).
+  os: ["windows", "macos"],
   stores: {
     settings: Store.global(Settings, DEFAULT_SETTINGS),
     intro: Store.global(Schema.Struct({ seen: Schema.Boolean }), { seen: false }),
