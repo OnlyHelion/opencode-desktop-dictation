@@ -1,7 +1,8 @@
-# Debugging the plugin in OpenCode Desktop (Windows)
+# Debugging the plugin in OpenCode Desktop
 
 Where each half of the plugin logs, how reloads work, and how to read the host's UI code.
-Learned on Desktop 2.4.5.
+Learned on Desktop 2.4.5 on Windows: every path below is a Windows one; the macOS
+Desktop log and bundle locations are unverified.
 
 ## Logs
 

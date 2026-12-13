@@ -2,3 +2,5 @@
 # every OS. Keeps `git status` quiet on Windows, where core.autocrlf=true
 # would otherwise expect CRLF working copies while tooling writes LF.
 * text=auto eol=lf
+# The CI decode fixture is PCM audio: never apply eol conversion to it.
+*.wav binary

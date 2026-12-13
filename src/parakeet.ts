@@ -1,10 +1,12 @@
 // The dictation engine: sherpa-onnx running the Parakeet TDT 0.6b v3 model.
-// Windows-only. The engine is a spawned subprocess (sherpa-onnx-offline.exe),
-// never a native module: the packaging rules forbid install scripts and
-// OpenCode installs the plugin from Git. One CLI invocation per dictation
-// transcribes the whole recording; its JSON result's text field is the
-// transcript. Downloads (runtime + model bundle) are verified against the
-// release API's reported size and sha256 before use.
+// Windows and macOS (spec #35): the engine is a spawned subprocess (the
+// profile's engine binary - sherpa-onnx-offline on macOS, sherpa-onnx-
+// offline.exe on Windows), never a native module: the packaging rules
+// forbid install scripts and OpenCode installs the plugin from Git. One CLI
+// invocation per dictation transcribes the whole recording; its JSON
+// result's text field is the transcript. Downloads (runtime + model bundle)
+// are verified against the release API's reported size and sha256 before
+// use.
 
 import { execSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -29,15 +31,119 @@ const TIMEOUT_MS = 120_000;
 // legitimately take much longer (10 min, independent of the recording cap).
 const EXTRACTION_TIMEOUT_MS = 600_000;
 
-// Install dirs under the local app data, deliberately NOT the legacy whisper
-// runtime dir (... \opencode-dictation\bin), so post-hand-check cleanup of
-// legacy files cannot touch the new install.
-const LOCAL_APP_DATA = proc?.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local");
-const RUNTIME_DIR = path.join(LOCAL_APP_DATA, "opencode-dictation", "sherpa");
-const MODELS_DIR = path.join(LOCAL_APP_DATA, "opencode-dictation", "models");
+// The pinned engine-runtime release tag: the profile's runtime asset name
+// embeds it (the model-release pin and the download caps stay with the
+// download code below).
+const RUNTIME_RELEASE = "v2.0.4";
 
-// Windows-only: the binary name is always the .exe form.
-const ENGINE_BINARY = "sherpa-onnx-offline.exe";
+// The one home for every value that differs between Windows and macOS
+// (spec #35, ticket #36): the install dirs, the engine and live-server
+// binary names, the runtime asset per platform and arch, the extraction
+// tool and its missing-tar quote, the physical-cores detection command,
+// the engine kill signal and the platform fact itself (isDarwin - ticket
+// #39's live gate keys on it, so no consumer ever compares a platform
+// string outside this profile).
+// Pure - explicit inputs only, no ambient reads; the glue (hostProfile)
+// reads process/os/env once and passes the values in. darwin is the only
+// alternative profile: every other platform - including the window
+// sandbox's undefined, where `process` does not exist - keeps the Windows
+// values the plugin ships with, and none of these values are consumed
+// there anyway.
+export interface PlatformProfileInputs {
+  platform?: string; // process.platform
+  arch?: string; // process.arch
+  homeDir: string; // os.homedir()
+  localAppData?: string; // process.env.LOCALAPPDATA (Windows only)
+  systemRoot?: string; // process.env.SystemRoot (Windows only)
+}
+
+export interface PlatformProfile {
+  // The platform fact every other value derives from. Main-side glue asks
+  // this instead of reading process.platform itself (the window sandbox
+  // has no process and keeps the Windows default - false - like every
+  // other value here).
+  isDarwin: boolean;
+  // Install dirs under the per-user app data, deliberately NOT the legacy
+  // whisper runtime dir (... \opencode-dictation\bin), so post-hand-check
+  // cleanup of legacy files cannot touch the new install.
+  runtimeDir: string;
+  modelsDir: string;
+  engineBinary: string;
+  serverBinary: string;
+  runtimeAsset: string;
+  tarPath: string;
+  // The readable quote for extract()'s missing-tar (ENOENT) path. The
+  // platform-conditional wording lives here (the seam invariant): a macOS
+  // user with a missing or broken tar is never told a Windows requirement.
+  tarMissingMessage: string;
+  coresCommand: string;
+  killSignal: NodeJS.Signals;
+}
+
+export function platformProfile(inputs: PlatformProfileInputs): PlatformProfile {
+  const { platform, arch, homeDir, localAppData, systemRoot } = inputs;
+  const isDarwin = platform === "darwin";
+  // Path joining follows the PROFILED platform, not the host: the pure
+  // function must produce darwin paths on any host (path.posix) and
+  // Windows paths on any host (path.win32), so the unit tests pin exact
+  // literals wherever they run. On the real host each matches its own
+  // path.join exactly (Windows: path.join === path.win32.join).
+  const join = isDarwin ? path.posix.join : path.win32.join;
+  // The asset-name arch policy from before the profile (anything that is not
+  // arm64 got x64), now applied to both platforms.
+  const assetArch = arch === "arm64" ? "arm64" : "x64";
+  if (isDarwin) {
+    // The macOS-conventional per-user app data: the one-for-one mirror of
+    // the Windows local-app-data semantics (spec #35). The Windows env
+    // inputs are ignored here.
+    const appData = join(homeDir, "Library", "Application Support", "opencode-dictation");
+    const tarPath = "/usr/bin/tar";
+    return {
+      isDarwin: true,
+      runtimeDir: join(appData, "sherpa"),
+      modelsDir: join(appData, "models"),
+      engineBinary: "sherpa-onnx-offline",
+      serverBinary: "sherpa-onnx-offline-websocket-server",
+      runtimeAsset: `sherpa-onnx-${RUNTIME_RELEASE}-osx-${assetArch}-shared-no-tts.tar.bz2`,
+      tarPath,
+      // macOS ships tar in every release: a missing or broken copy means a
+      // damaged system, not a missing feature to install.
+      tarMissingMessage: `Could not run ${tarPath}; macOS ships tar in every release, so a missing or broken copy means a damaged system`,
+      coresCommand: "sysctl -n hw.physicalcpu",
+      killSignal: "SIGKILL",
+    };
+  }
+  const appData = join(localAppData ?? join(homeDir, "AppData", "Local"), "opencode-dictation");
+  return {
+    isDarwin: false,
+    runtimeDir: join(appData, "sherpa"),
+    modelsDir: join(appData, "models"),
+    engineBinary: "sherpa-onnx-offline.exe",
+    serverBinary: "sherpa-onnx-offline-websocket-server.exe",
+    runtimeAsset: `sherpa-onnx-${RUNTIME_RELEASE}-win-${assetArch}-shared-MD-Release-no-tts.tar.bz2`,
+    tarPath: join(systemRoot ?? "C:\\Windows", "System32", "tar.exe"),
+    // Byte-identical to the message the plugin shipped before the profile
+    // (the Windows byte-identity requirement): Windows 10 1803+ ships
+    // tar.exe, so a missing one means an older Windows.
+    tarMissingMessage: "Could not run tar.exe; Windows 10 version 1803 or later is required",
+    coresCommand:
+      'powershell -NoProfile -Command "(Get-CimInstance Win32_Processor | Measure-Object NumberOfCores -Sum).Sum"',
+    killSignal: "SIGKILL",
+  };
+}
+
+// This process's profile, resolved once: the ambient reads live here (the
+// window sandbox has no `process`, so platform/arch/env stay undefined and
+// the profile keeps its Windows defaults there). Every platform-dependent
+// code path in this module and in live-server.ts consumes it - no
+// platform-conditional constant or branch exists outside platformProfile.
+export const hostProfile: PlatformProfile = platformProfile({
+  platform: proc?.platform,
+  arch: proc?.arch,
+  homeDir: os.homedir(),
+  localAppData: proc?.env.LOCALAPPDATA,
+  systemRoot: proc?.env.SystemRoot,
+});
 
 const isExecutable = (file: string) => {
   try {
@@ -64,9 +170,9 @@ function findIn(dir: string, binary: string): string | undefined {
 // Searches for an engine binary: the managed runtime dir first (Desktop
 // starts with a minimal PATH), then PATH itself. Pure discovery against the
 // two search roots; exported so the live dictation server binary (a sibling
-// of sherpa-onnx-offline.exe in the same runtime) uses the same lookup.
+// of the final-pass engine binary in the same runtime) uses the same lookup.
 export function findRuntimeBinary(binary: string): string | undefined {
-  const managed = findIn(RUNTIME_DIR, binary);
+  const managed = findIn(hostProfile.runtimeDir, binary);
   if (managed !== undefined) return managed;
   for (const dir of (proc?.env.PATH ?? "").split(path.delimiter)) {
     if (!path.isAbsolute(dir)) continue;
@@ -78,7 +184,7 @@ export function findRuntimeBinary(binary: string): string | undefined {
 
 // The final-pass engine binary.
 export function findEngine(): string | undefined {
-  return findRuntimeBinary(ENGINE_BINARY);
+  return findRuntimeBinary(hostProfile.engineBinary);
 }
 
 // The fixed Parakeet TDT 0.6b v3 int8 bundle, as extracted from its tarball:
@@ -128,22 +234,19 @@ export function hasModelFiles(dir: string): boolean {
 
 // The installed model bundle, or undefined when it is missing or incomplete.
 export function findModelBundle(): ModelBundle | undefined {
-  return hasModelFiles(MODELS_DIR) ? modelFilesIn(MODELS_DIR) : undefined;
+  const dir = hostProfile.modelsDir;
+  return hasModelFiles(dir) ? modelFilesIn(dir) : undefined;
 }
 
-// Pinned releases: the runtime tag and the project model-release tag. Both
+// The project model-release pin and the download caps (the runtime tag
+// lives up in the platform profile, whose asset name embeds it). Both
 // tarballs are verified against the release API's reported size and sha256
 // digest at download time (user story: every downloaded file is checked
 // before use; a corrupt or tampered download is rejected, not run).
-const RUNTIME_RELEASE = "v2.0.4";
 const MODEL_RELEASE = "asr-models";
 const MODEL_ASSET = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2";
 const MAX_RUNTIME_BYTES = 100e6; // the runtime tarball is ~27 MB
 const MAX_MODEL_BYTES = 1e9; // the model tarball is ~487 MB
-
-// Windows-only: the shared-MD-Release-no-tts build, x64 or arm64 by arch.
-const runtimeAssetName = () =>
-  `sherpa-onnx-${RUNTIME_RELEASE}-win-${proc?.arch === "arm64" ? "arm64" : "x64"}-shared-MD-Release-no-tts.tar.bz2`;
 
 interface ReleaseAsset {
   name: string;
@@ -191,7 +294,7 @@ function memoized<T>(fetcher: () => Promise<T>): () => Promise<T> {
 }
 
 const runtimeAsset = memoized(() =>
-  fetchReleaseAsset(RUNTIME_RELEASE, runtimeAssetName(), MAX_RUNTIME_BYTES, "runtime"),
+  fetchReleaseAsset(RUNTIME_RELEASE, hostProfile.runtimeAsset, MAX_RUNTIME_BYTES, "runtime"),
 );
 const modelAsset = memoized(() =>
   fetchReleaseAsset(MODEL_RELEASE, MODEL_ASSET, MAX_MODEL_BYTES, "speech model"),
@@ -217,12 +320,13 @@ async function downloadVerified(asset: ReleaseAsset, archive: string, what: stri
   );
 }
 
-// The system tar (bsdtar) ships with Windows 10 1803 and later, handles
-// bzip2, and System32 is on even Desktop's minimal PATH. --strip-components=1
-// drops the tarball's top-level directory so bin/ (resp. the model files)
-// land directly under the target dir.
+// The system tar from the profile: Windows 10 1803 and later ship bsdtar in
+// System32 (on even Desktop's minimal PATH); macOS always has /usr/bin/tar.
+// Both handle bzip2 and keep the exec bits. --strip-components=1 drops the
+// tarball's top-level directory so bin/ (resp. the model files) land
+// directly under the target dir.
 async function extract(archive: string, dir: string): Promise<void> {
-  const tar = path.join(proc?.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe");
+  const tar = hostProfile.tarPath;
   let extracted;
   try {
     extracted = await run(
@@ -232,8 +336,11 @@ async function extract(archive: string, dir: string): Promise<void> {
       EXTRACTION_TIMEOUT_MS,
     );
   } catch (err) {
+    // The missing-tar quote is the profile's (every platform-conditional
+    // string lives there - no inline platform branch here): each platform
+    // is told its own requirement, readably (spec story 21, ticket #39).
     if ((err as NodeJS.ErrnoException)?.code === "ENOENT")
-      throw new Error("Could not run tar.exe; Windows 10 version 1803 or later is required");
+      throw new Error(hostProfile.tarMissingMessage);
     throw err;
   }
   if (extracted.code !== 0)
@@ -262,21 +369,21 @@ async function downloadAndExtract<T>(
   }
 }
 
-// Downloads and extracts the runtime into RUNTIME_DIR; returns the engine
-// binary the extraction produced.
+// Downloads and extracts the runtime into the profile's runtime dir; returns
+// the engine binary the extraction produced.
 export async function downloadRuntime(): Promise<string> {
-  return downloadAndExtract(await runtimeAsset(), "Runtime", RUNTIME_DIR, () => {
+  return downloadAndExtract(await runtimeAsset(), "Runtime", hostProfile.runtimeDir, () => {
     const binary = findEngine();
-    if (!binary) throw new Error(`${ENGINE_BINARY} not found after extraction`);
+    if (!binary) throw new Error(`${hostProfile.engineBinary} not found after extraction`);
     return binary;
   });
 }
 
-// Downloads and extracts the model bundle into MODELS_DIR. The bundle is
-// fixed: there is nothing to name and no model picker.
+// Downloads and extracts the model bundle into the profile's model dir. The
+// bundle is fixed: there is nothing to name and no model picker.
 export async function downloadModel(): Promise<void> {
-  await downloadAndExtract(await modelAsset(), "Speech model", MODELS_DIR, () => {
-    if (!hasModelFiles(MODELS_DIR))
+  await downloadAndExtract(await modelAsset(), "Speech model", hostProfile.modelsDir, () => {
+    if (!hasModelFiles(hostProfile.modelsDir))
       throw new Error("Speech model files not found after extraction");
   });
 }
@@ -323,10 +430,10 @@ export function clampThreads(physical: number | undefined, logical: number): num
   return Math.max(1, Math.min(physical ?? logical, logical, THREAD_CAP));
 }
 
-// Physical-core detection, attempted once per process: one PowerShell CIM
-// query (summed over sockets), ~0.5 s on the first call - never at startup.
-// Failure leaves the value undefined; clampThreads then falls back to logical
-// cores. Windows-only: the darwin sysctl path is gone with the macOS support.
+// Physical-core detection, attempted once per process: one query - the
+// profile's coresCommand (a PowerShell CIM sum on Windows, sysctl on
+// macOS), ~0.5 s on the first call - never at startup. Failure leaves the
+// value undefined; clampThreads then falls back to logical cores.
 const EXEC_OPTS = { timeout: 5_000, windowsHide: true };
 let physicalCores: number | undefined;
 let physicalCoresTried = false;
@@ -334,15 +441,9 @@ let physicalCoresTried = false;
 function detectPhysicalCores(): number | undefined {
   if (physicalCoresTried) return physicalCores;
   physicalCoresTried = true;
-  if (proc?.platform !== "win32") return physicalCores;
   try {
     const parsed = Number.parseInt(
-      execSync(
-        'powershell -NoProfile -Command "(Get-CimInstance Win32_Processor | Measure-Object NumberOfCores -Sum).Sum"',
-        EXEC_OPTS,
-      )
-        .toString()
-        .trim(),
+      execSync(hostProfile.coresCommand, EXEC_OPTS).toString().trim(),
       10,
     );
     if (Number.isFinite(parsed) && parsed > 0) physicalCores = parsed;
@@ -412,7 +513,7 @@ function run(binary: string, args: string[], timeoutMessage: string, timeoutMs: 
     child.stdout.on("data", (chunk) => (stdout += chunk));
     child.stderr.on("data", (chunk) => (stderr += chunk));
     const timer = setTimeout(() => {
-      child.kill("SIGKILL");
+      child.kill(hostProfile.killSignal);
       reject(new Error(timeoutMessage));
     }, timeoutMs);
     child.on("error", (err) => {

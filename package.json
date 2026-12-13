@@ -1,8 +1,8 @@
 {
   "name": "opencode-dictation",
-  "version": "0.6.2",
+  "version": "0.7.0",
   "private": true,
-  "description": "Offline voice dictation and speech to text for OpenCode Desktop on Windows: local Parakeet TDT 0.6b v3 via sherpa-onnx, push-to-talk, live dictation, auto-send. No audio leaves your machine.",
+  "description": "Offline voice dictation and speech to text for OpenCode Desktop on Windows and macOS: local Parakeet TDT 0.6b v3 via sherpa-onnx, push-to-talk, live dictation, auto-send. No audio leaves your machine.",
   "homepage": "https://github.com/OnlyHelion/opencode-voice-dictation#readme",
   "bugs": "https://github.com/OnlyHelion/opencode-voice-dictation/issues",
   "license": "MIT",
