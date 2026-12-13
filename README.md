@@ -7,7 +7,7 @@
   </picture>
 </a>
 
-Offline voice dictation and speech to text for the [OpenCode](https://opencode.ai) Desktop app on
+Offline desktop dictation and speech to text for the [OpenCode](https://opencode.ai) Desktop app on
 Windows and macOS. Recognition is fully local - [Parakeet TDT 0.6b v3](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models)
 decoded by [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) at roughly 27x realtime on CPU - so
 no audio leaves your machine.
@@ -125,6 +125,57 @@ composer every couple of seconds, and the final pass after you stop refines it.
 - **Honest limits.** Windows and macOS; Desktop app only, no terminal UI; one fixed model (25 European
   languages, detected from the audio); recordings capped at 5 minutes. macOS support is
   CI-smoke-tested on Apple Silicon; real-world use unverified.
+
+## How it compares
+
+There are four ways to talk to OpenCode with your voice. This plugin is the one that lives _inside_
+the OpenCode Desktop prompt:
+
+| Option                                | Where words land                              | Where it runs                           | Platforms             | Price |
+| ------------------------------------- | --------------------------------------------- | --------------------------------------- | --------------------- | ----- |
+| **This plugin** (in-app)              | The OpenCode Desktop composer, at your cursor | Local (Parakeet / sherpa-onnx)          | Windows, macOS        | Free  |
+| Hex (official, system-wide)           | Whatever app has focus                        | Local                                   | Windows, macOS, Linux | Free  |
+| OS dictation (Win+H, macOS Dictation) | Any text box                                  | Windows online (Azure), macOS on-device | Built into the OS     | Free  |
+| Terminal-only plugins                 | The OpenCode TUI prompt                       | Varies (local or cloud)                 | Varies                | Free  |
+
+- **In-app, not system-wide.** Words land in the OpenCode Desktop composer - no focus stealing, no
+  clipboard juggling, no second app running in the background.
+- **Complements Hex and OS dictation.** Reach for this when you want dictation tied to the OpenCode
+  Desktop window (status pill, auto-send, per-window settings); reach for Hex or a system-wide app
+  when you want to dictate across every application.
+- **Offline by default.** Recognition runs locally, so nothing is uploaded.
+
+## FAQ
+
+**Does it work in the OpenCode terminal (TUI)?**
+No. This plugin targets the OpenCode **Desktop** app only; it does not run in the terminal UI.
+
+**Does it work on Linux?**
+No - Windows 10 (1803 or later) and macOS 11 or later only.
+
+**Is my audio uploaded anywhere?**
+No. Recognition runs entirely on your machine in a local `sherpa-onnx` process. No audio,
+transcript, or telemetry leaves your computer.
+
+**What languages does it support?**
+One fixed model covers 25 European languages and detects the language from your audio - there is no
+language setting to configure.
+
+**Do I need an account, API key, or subscription?**
+No. It is free and MIT-licensed, with no cloud service and no account.
+
+**Why did I get a "No speech detected" toast?**
+The recording was digital silence, or your voice fell below the engine's sensitivity floor. Check
+the input device in **Settings → Dictation**, and note that recordings stop at 5 minutes.
+
+**How is this different from Hex or system-wide dictation?**
+Hex and OS dictation type into whatever app has focus. This plugin inserts the transcript directly
+into the OpenCode Desktop composer, with a status pill, auto-send, and per-window settings. It
+complements system-wide tools rather than replacing them.
+
+**What speech model does it use?**
+[Parakeet TDT 0.6b v3](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models), decoded by
+[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) at roughly 27x realtime on CPU.
 
 ## Credits
 
