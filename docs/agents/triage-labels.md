@@ -14,5 +14,5 @@ When a skill mentions a role (e.g. "apply the AFK-ready triage label"), use the 
 
 Edit the "Label in our tracker" column to match whatever vocabulary you actually use.
 
-Labels live on the project repo: `gh label list --repo OnlyHelion/opencode-voice-dictation`
+Labels live on the project repo: `gh label list --repo OnlyHelion/opencode-desktop-dictation`
 (all five created there 2026-12-10).

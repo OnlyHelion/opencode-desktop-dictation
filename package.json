@@ -2,13 +2,23 @@
   "name": "opencode-desktop-dictation",
   "version": "0.7.0",
   "description": "Offline voice dictation and speech to text for OpenCode Desktop on Windows and macOS: local Parakeet TDT 0.6b v3 via sherpa-onnx, push-to-talk, live dictation, auto-send. No audio leaves your machine.",
-  "homepage": "https://github.com/OnlyHelion/opencode-voice-dictation#readme",
-  "bugs": "https://github.com/OnlyHelion/opencode-voice-dictation/issues",
+  "keywords": [
+    "dictation",
+    "local-first",
+    "offline",
+    "opencode",
+    "opencode-plugin",
+    "privacy",
+    "speech-to-text",
+    "voice-dictation"
+  ],
+  "homepage": "https://github.com/OnlyHelion/opencode-desktop-dictation#readme",
+  "bugs": "https://github.com/OnlyHelion/opencode-desktop-dictation/issues",
   "license": "MIT",
   "author": "Qonto",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/OnlyHelion/opencode-voice-dictation.git"
+    "url": "git+https://github.com/OnlyHelion/opencode-desktop-dictation.git"
   },
   "files": [
     "dist"

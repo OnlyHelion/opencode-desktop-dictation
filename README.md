@@ -1,4 +1,4 @@
-# opencode-voice-dictation
+# opencode-desktop-dictation
 
 <a href="https://opencode.ai">
   <picture>
@@ -36,13 +36,13 @@ no audio leaves your machine.
 Latest from the default branch:
 
 ```bash
-opencode plugin add github:OnlyHelion/opencode-voice-dictation
+opencode plugin add github:OnlyHelion/opencode-desktop-dictation
 ```
 
-Or a pinned release - name the git tag of the version you want ([all releases](https://github.com/OnlyHelion/opencode-voice-dictation/releases); the newest is `v0.7.0`):
+Or a pinned release - name the git tag of the version you want ([all releases](https://github.com/OnlyHelion/opencode-desktop-dictation/releases); the newest is `v0.7.0`):
 
 ```bash
-opencode plugin add github:OnlyHelion/opencode-voice-dictation#v0.7.0
+opencode plugin add github:OnlyHelion/opencode-desktop-dictation#v0.7.0
 ```
 
 Both stay on the version they installed until you run `opencode plugin update`. To move with the
