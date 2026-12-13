@@ -37,6 +37,10 @@ jobs:
           node-version: 24
       - run: npm ci
       - name: Provision and verify the runtime on macOS arm64
+        env:
+          # Shared runner egress IPs exhaust the unauthenticated 60/hr budget;
+          # the built-in token rides the per-repo budget instead.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/ci-smoke-probe.ts
 
   # Ticket #38: on-demand end-to-end decode (manual trigger only) - pinned
@@ -52,4 +56,6 @@ jobs:
           node-version: 24
       - run: npm ci
       - name: Decode the fixture with the production engine arguments
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/ci-decode-probe.ts

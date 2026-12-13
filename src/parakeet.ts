@@ -258,22 +258,43 @@ interface ReleaseAsset {
   sha256: string;
 }
 
+// Unauthenticated api.github.com calls are limited to 60 requests per hour
+// per source IP, and CI runners egress through shared IPs, so an exhausted
+// pool 403s for reasons unrelated to this plugin. When the environment
+// provides a token (CI passes the built-in GITHUB_TOKEN; user machines leave
+// it unset) authenticate instead and ride the per-repo budget. The typeof
+// guard keeps the renderer bundle (gui.tsx imports this module) from
+// touching process at all.
+const GITHUB_TOKEN = typeof process !== "undefined" ? process.env.GITHUB_TOKEN : undefined;
+
 async function fetchReleaseAsset(
   tag: string,
   name: string,
   maxBytes: number,
   what: string,
 ): Promise<ReleaseAsset> {
+  const headers: Record<string, string> = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "opencode-desktop-dictation",
+  };
+  if (GITHUB_TOKEN !== undefined && GITHUB_TOKEN !== "")
+    headers.Authorization = `Bearer ${GITHUB_TOKEN}`;
   const response = await fetch(
     `https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/tags/${tag}`,
-    {
-      headers: {
-        Accept: "application/vnd.github+json",
-        "User-Agent": "opencode-desktop-dictation",
-      },
-    },
+    { headers },
   );
-  if (!response.ok) throw new Error(`${what} release lookup failed: HTTP ${response.status}`);
+  if (!response.ok) {
+    // GitHub's 403 body names whose budget ran out; the bare status code was
+    // missing exactly that diagnosis. Headers plus a body snippet make the
+    // next failure explain itself.
+    const remaining = response.headers.get("x-ratelimit-remaining") ?? "unknown";
+    const reset = response.headers.get("x-ratelimit-reset") ?? "unknown";
+    const body = (await response.text()).slice(0, 200);
+    throw new Error(
+      `${what} release lookup failed: HTTP ${response.status} ` +
+        `(x-ratelimit-remaining: ${remaining}, x-ratelimit-reset: ${reset}); body: ${body}`,
+    );
+  }
   const release = (await response.json()) as {
     assets?: { name?: string; size?: number; digest?: string; browser_download_url?: string }[];
   };
