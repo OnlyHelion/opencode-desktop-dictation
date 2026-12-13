@@ -5,9 +5,9 @@ import { encodeUtterance, liveStartGate, parseUtteranceReply } from "../src/live
 import { platformProfile } from "../src/parakeet.ts";
 
 // Unit tests for the main-half live-server module's pure exports: the
-// utterance-frame encoding and the reply-text parsing. The spawn/WebSocket/
-// slot glue is glue (repo precedent: e2e probes + the Desktop hand-check
-// cover it, not CI).
+// utterance-frame encoding, the reply-text parsing and the temporary macOS
+// live gate (ticket #39). The spawn/WebSocket/slot glue is glue (repo
+// precedent: e2e probes + the Desktop hand-check cover it, not CI).
 
 test("encodeUtterance writes [u32 rate][u32 payload BYTE count][f32 samples]", () => {
   // 3 f32 samples = 12 payload bytes, the shape the window sends over Ipc.
