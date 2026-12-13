@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { encodeUtterance, parseUtteranceReply } from "../src/live-server.ts";
+import { encodeUtterance, liveStartGate, parseUtteranceReply } from "../src/live-server.ts";
+import { platformProfile } from "../src/parakeet.ts";
 
 // Unit tests for the main-half live-server module's pure exports: the
 // utterance-frame encoding and the reply-text parsing. The spawn/WebSocket/
@@ -63,4 +64,30 @@ test("parseUtteranceReply rejects malformed replies readably", () => {
   assert.throws(() => parseUtteranceReply(""), /invalid JSON/);
   assert.throws(() => parseUtteranceReply('{"nope": 1}'), /no text field/);
   assert.throws(() => parseUtteranceReply('{"text": 42}'), /not a string/);
+});
+
+test("the temporary macOS live gate holds macOS back with one honest reason", () => {
+  // Ticket #39, removed by #40 (the FIFO watchdog port): live dictation on
+  // macOS would run the resident server whose PowerShell pipe watchdog
+  // silently fails on POSIX - the orphan hole would reopen. The window
+  // turns the { ok: false, reason } into ONE toast (the shared poison-once
+  // path) and a final-only session, so the reason must say what macOS does
+  // not have yet AND what still works.
+  const darwin = platformProfile({ platform: "darwin", arch: "arm64", homeDir: "/Users/tester" });
+  const gated = liveStartGate(darwin);
+  assert.notEqual(gated, undefined);
+  assert.equal(gated?.ok, false);
+  assert.match(gated?.reason ?? "", /not yet available on macOS/);
+  assert.match(gated?.reason ?? "", /transcript arrives when you stop/);
+});
+
+test("the live gate never fires off darwin: Windows live dictation is untouched", () => {
+  // Windows behavior is byte-identical (spec #35's hard constraint): the
+  // gate is undefined there, so startLiveServer proceeds exactly as today.
+  const windows = platformProfile({
+    platform: "win32",
+    arch: "x64",
+    homeDir: "C:\\Users\\tester",
+  });
+  assert.equal(liveStartGate(windows), undefined);
 });

@@ -32,6 +32,7 @@ import {
   parakeetThreads,
   transcribe,
   type ModelBundle,
+  type PlatformProfile,
 } from "./parakeet.ts";
 import { SOUND_LEVEL } from "./recorder.ts";
 import { HEADER_BYTES, MAX_SECONDS, SAMPLE_RATE, trimTrailingSilence } from "./wav.ts";
@@ -133,6 +134,26 @@ export function parseUtteranceReply(reply: string): string {
   if (typeof field !== "string")
     throw new Error("Live dictation server result text is not a string");
   return field.trim();
+}
+
+// TEMPORARY: the macOS live gate (ticket #39, removed by #40). Live
+// dictation needs the resident server's orphan guard, and the guard is the
+// PowerShell pipe watchdog - which silently fails on POSIX, so shipping
+// macOS live now would reopen the orphan hole (a hard-killed app could
+// leave the server running). #40 ports the watchdog (FIFO + /bin/sh) and
+// deletes this gate: the removal is this function plus its one call site in
+// startLiveServer(). The reason is the one honest sentence the user gets:
+// the window toasts it under the shared "Live dictation stopped" title and
+// runs the session final-only - the CLI fallback still delivers the
+// transcript, so "dictation still works" is what the user gets, not a
+// platitude.
+const LIVE_MACOS_REASON =
+  "Live dictation is not yet available on macOS. Dictation still works: the transcript arrives when you stop.";
+
+// Pure decision (tested): darwin gates with the honest reason; Windows and
+// every other profile return undefined and live starts exactly as today.
+export function liveStartGate(profile: PlatformProfile): StartResult | undefined {
+  return profile.isDarwin ? { ok: false, reason: LIVE_MACOS_REASON } : undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -608,6 +629,18 @@ function killSlot(): void {
 // spawn, ready, connect) with the orphan-proofing watchdog armed from the
 // first moment the process exists.
 export async function startLiveServer(): Promise<StartResult> {
+  // The temporary macOS gate (ticket #39): darwin never spawns the resident
+  // server - one honest reason, and the window's poison-once path (shared
+  // with every failure below) turns it into a final-only session whose
+  // final pass rides the CLI fallback. startFailure + poisoned are set like
+  // every failure path, so even a tick that beats the warm-up quotes the
+  // same honest reason.
+  const gated = liveStartGate(hostProfile);
+  if (gated !== undefined) {
+    startFailure = gated.reason;
+    poisoned = true;
+    return gated;
+  }
   // A new session: the previous session's poison does not carry over (a NEW
   // session may retry - poison is per-session, per the ticket).
   poisoned = false;
