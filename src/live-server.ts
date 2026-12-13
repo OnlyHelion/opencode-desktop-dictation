@@ -679,10 +679,16 @@ function spawnFifoWatchdog(serverPid: number, request: WatchdogRequest): void {
   try {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-dictation-"));
     fifo = path.join(dir, "watchdog.fifo");
-    // mkfifo is a base-system macOS binary (like /usr/bin/tar and sysctl);
-    // the bare name resolves on Desktop's system PATH. Missing or failing:
-    // the catch below forgoes the guard.
-    const made = spawnSync("mkfifo", [fifo], { stdio: "ignore" });
+    // Spawned by ABSOLUTE path, not the bare name: Desktop starts with a
+    // minimal PATH (the AGENTS.md invariant), and whether the bare name
+    // resolves there was never verified - a failed resolution would leave
+    // the orphan guard silently nonexistent. /usr/bin/mkfifo is where
+    // macOS ships it (base system; Apple's own erase-install.sh calls it
+    // by this path). Node exposes no FIFO-creation builtin (fs.mkfifo is
+    // still an open request, nodejs/node#38344), so the spawn stays; if
+    // the binary is somehow missing, the catch below forgoes the guard -
+    // the spec's sanctioned degradation.
+    const made = spawnSync("/usr/bin/mkfifo", [fifo], { stdio: "ignore" });
     if (made.error !== undefined || made.status !== 0) throw new Error("mkfifo failed");
     // Main holds the write end for the server's lifetime. O_NONBLOCK: a
     // write-only open of a FIFO blocks until a reader shows up, and the
