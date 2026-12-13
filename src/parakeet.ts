@@ -1,10 +1,12 @@
 // The dictation engine: sherpa-onnx running the Parakeet TDT 0.6b v3 model.
-// Windows-only. The engine is a spawned subprocess (sherpa-onnx-offline.exe),
-// never a native module: the packaging rules forbid install scripts and
-// OpenCode installs the plugin from Git. One CLI invocation per dictation
-// transcribes the whole recording; its JSON result's text field is the
-// transcript. Downloads (runtime + model bundle) are verified against the
-// release API's reported size and sha256 before use.
+// Windows and macOS (spec #35): the engine is a spawned subprocess (the
+// profile's engine binary - sherpa-onnx-offline on macOS, sherpa-onnx-
+// offline.exe on Windows), never a native module: the packaging rules
+// forbid install scripts and OpenCode installs the plugin from Git. One CLI
+// invocation per dictation transcribes the whole recording; its JSON
+// result's text field is the transcript. Downloads (runtime + model bundle)
+// are verified against the release API's reported size and sha256 before
+// use.
 
 import { execSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
