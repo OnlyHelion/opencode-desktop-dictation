@@ -10,11 +10,11 @@
 Offline desktop dictation and speech to text for the [OpenCode](https://opencode.ai) Desktop app on
 Windows and macOS. Recognition is fully local - [Parakeet TDT 0.6b v3](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models)
 decoded by [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) at roughly 27x realtime on CPU - so
-no audio leaves your machine.
+no audio leaves your machine. Like Wispr Flow, but inside the Desktop app - no system-wide app,
+subscription or extra install.
 
 ![Mock of dictating a message into the OpenCode prompt](assets/demo.gif)
 
-- No audio leaves the machine: everything runs locally on it.
 - Push-to-talk, live dictation and auto-send options.
 - One fixed model covering 25 European languages; nothing to configure.
 - Desktop app only. It does not run in the terminal UI.
@@ -30,6 +30,7 @@ no audio leaves your machine.
   into the plugin's per-user app data: `%LOCALAPPDATA%\opencode-desktop-dictation` on Windows or
   `~/Library/Application Support/opencode-desktop-dictation` on macOS, each with a `sherpa` (runtime)
   and `models` subdirectory.
+- macOS support is CI-smoke-tested on Apple Silicon; real-world use is unverified.
 
 ## Install
 
@@ -63,7 +64,7 @@ Change the key in **Settings → Shortcuts**.
 
 While recording, a status pill above the composer shows the elapsed time (`Listening m:ss`) and turns to
 `Transcribing…` while the final pass runs; runtime and model downloads show `Downloading…`. The first
-recording also shows a one-time **Dictation settings** pill. Recordings stop at 5 minutes.
+recording also shows a one-time **Dictation settings** pill.
 
 ## Dictation settings
 
@@ -114,18 +115,6 @@ composer every couple of seconds, and the final pass after you stop refines it.
 - **Cancel** (Escape, the Cancel pill, or the palette command) restores the pre-dictation text
   exactly - as long as you have not edited; once you have, your text stays.
 
-## Why local, in-app dictation
-
-- **Private and offline.** Cloud speech-to-text services and dictation apps ship your audio
-  somewhere; this plugin never does. Recognition runs in a local `sherpa-onnx` process on your machine.
-- **In-app, not system-wide.** Words land in the OpenCode Desktop prompt at your cursor - a
-  Wispr Flow-style experience inside OpenCode, without a system-wide app, a subscription or an
-  extra install. It complements system-wide dictation tools (including OpenCode's own hex app)
-  instead of replacing them.
-- **Honest limits.** Windows and macOS; Desktop app only, no terminal UI; one fixed model (25 European
-  languages, detected from the audio); recordings capped at 5 minutes. macOS support is
-  CI-smoke-tested on Apple Silicon; real-world use unverified.
-
 ## How it compares
 
 There are four ways to talk to OpenCode with your voice. This plugin is the one that lives _inside_
@@ -143,7 +132,6 @@ the OpenCode Desktop prompt:
 - **Complements Hex and OS dictation.** Reach for this when you want dictation tied to the OpenCode
   Desktop window (status pill, auto-send, per-window settings); reach for Hex or a system-wide app
   when you want to dictate across every application.
-- **Offline by default.** Recognition runs locally, so nothing is uploaded.
 
 ## FAQ
 
