@@ -85,9 +85,8 @@ const MODEL_TYPE = "nemo_transducer";
 // 300 ms (the proven whisper-era value) to 600 ms: the #16 diagnosis
 // measured that trimTrailingSilence cuts a trailing word whose every sample
 // peaks at or below SOUND_LEVEL when the pad is only 300 ms, and 600 ms
-// recovers that marginal band (ledger: "pad 300->600 ms recovers that
-// level"). The threshold is SOUND_LEVEL, the same gate the live ticks use
-// (see recorder.ts).
+// recovers that marginal band. The threshold is SOUND_LEVEL, the same gate
+// the live ticks use (see recorder.ts).
 const SILENCE_PAD_MS = 600;
 
 // The live server binary, found the same way as the CLI engine (managed
