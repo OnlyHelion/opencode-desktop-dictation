@@ -1,6 +1,6 @@
 # AGENTS.md - opencode-dictation
 
-OpenCode Desktop GUI plugin, Windows-only, Parakeet TDT 0.6b v3 via sherpa-onnx. No TUI part, no LLM.
+OpenCode Desktop GUI plugin, Windows and macOS, Parakeet TDT 0.6b v3 via sherpa-onnx. No TUI part, no LLM.
 
 ## Key invariants
 
@@ -13,13 +13,25 @@ OpenCode Desktop GUI plugin, Windows-only, Parakeet TDT 0.6b v3 via sherpa-onnx.
   there. `main` runs in the Electron main process: file, network and
   `sherpa-onnx` engine work lives there.
 - The Ipc id must start with the package name: `opencode-dictation.parakeet`.
-- Windows-only: `Plugin.define` gates on `os: ["windows"]`; there are no macOS
-  code paths. Desktop's PATH is minimal, so the engine binary
-  (`sherpa-onnx-offline.exe`) is looked up in the managed runtime dir
-  (`%LOCALAPPDATA%\opencode-dictation\sherpa`, auto-downloaded from the pinned
-  sherpa-onnx release and checksum-verified) first, then PATH. The fixed
-  Parakeet model bundle lives in `%LOCALAPPDATA%\opencode-dictation\models` -
-  deliberately NOT the legacy whisper runtime dir (`...\bin`).
+- Platform profile: `Plugin.define` gates on `os: ["windows", "macos"]`, and
+  every value that differs between the two lives in `platformProfile()`
+  (src/parakeet.ts) - the single seam, pure with five explicit inputs
+  (platform, arch, homeDir, localAppData, systemRoot), resolved once per
+  process as `hostProfile`; no platform-conditional constant or branch
+  exists outside it. Dirs: `%LOCALAPPDATA%\opencode-dictation\{sherpa,models}`
+  on Windows vs `~/Library/Application Support/opencode-dictation/{sherpa,models}`
+  on macOS - deliberately NOT the legacy whisper runtime dir (`...\bin`).
+  Binaries: `sherpa-onnx-offline[.exe]` and
+  `sherpa-onnx-offline-websocket-server[.exe]`; the runtime asset is split per
+  platform+arch; tar is System32 on Windows vs `/usr/bin/tar` on macOS; cores
+  come from PowerShell CIM vs `sysctl -n hw.physicalcpu`; the kill signal is
+  SIGKILL on both. Desktop's PATH is minimal, so the engine binary is looked
+  up in the managed runtime dir (auto-downloaded from the pinned sherpa-onnx
+  release and checksum-verified) first, then PATH. The live server's orphan
+  watchdog splits by mechanism at the top of spawnWatchdog/disarmWatchdog,
+  keyed on `hostProfile.isDarwin`: a Windows named pipe + PowerShell vs a
+  macOS FIFO + `/bin/sh`, where main opens the FIFO's read end and hands it
+  to the child as stdin, so the EOF kill (main gone) is structural.
 - Settings live in plugin storage (`Store.global`) and are edited in Settings →
   Dictation. `opencode.jsonc` options are not read. The engine is one fixed
   bundle: the window passes only the recording on each Ipc call - there is no
