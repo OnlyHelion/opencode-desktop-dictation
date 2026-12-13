@@ -481,7 +481,7 @@ function spawnWatchdog(serverPid: number, request: WatchdogRequest): void {
     spawnFifoWatchdog(serverPid, request);
     return;
   }
-  const pipeName = "opencode-dictation-" + randomUUID();
+  const pipeName = "opencode-desktop-dictation-" + randomUUID();
   const pipeServer = net.createServer();
   pipeServer.on("error", () => {
     // Best effort: a pipe hiccup costs the orphan guard, not dictation.
@@ -677,7 +677,7 @@ function spawnFifoWatchdog(serverPid: number, request: WatchdogRequest): void {
   let writeFd: number | undefined;
   let readFd: number | undefined;
   try {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-dictation-"));
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-desktop-dictation-"));
     fifo = path.join(dir, "watchdog.fifo");
     // Spawned by ABSOLUTE path, not the bare name: Desktop starts with a
     // minimal PATH (the AGENTS.md invariant), and whether the bare name
@@ -839,7 +839,7 @@ async function startNewSlot(): Promise<StartResult> {
   let proc: ChildProcess | undefined;
   try {
     const port = await freePort();
-    logDir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-dictation-"));
+    logDir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-desktop-dictation-"));
     const spawned = spawnServer(
       binary,
       model,

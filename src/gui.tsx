@@ -196,7 +196,7 @@ const CheckOutput = Schema.Struct({
 });
 
 const DictationIpc = Ipc.define({
-  id: "opencode-dictation.parakeet",
+  id: "opencode-desktop-dictation.parakeet",
   methods: {
     check: { output: CheckOutput },
     downloadRuntime: {},

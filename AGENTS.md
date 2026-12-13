@@ -1,4 +1,4 @@
-# AGENTS.md - opencode-dictation
+# AGENTS.md - opencode-desktop-dictation
 
 OpenCode Desktop GUI plugin, Windows and macOS, Parakeet TDT 0.6b v3 via sherpa-onnx. No TUI part, no LLM.
 
@@ -12,14 +12,14 @@ OpenCode Desktop GUI plugin, Windows and macOS, Parakeet TDT 0.6b v3 via sherpa-
 - `setup` runs in each window: recording (`getUserMedia`, WAV encoding) lives
   there. `main` runs in the Electron main process: file, network and
   `sherpa-onnx` engine work lives there.
-- The Ipc id must start with the package name: `opencode-dictation.parakeet`.
+- The Ipc id must start with the package name: `opencode-desktop-dictation.parakeet`.
 - Platform profile: `Plugin.define` gates on `os: ["windows", "macos"]`, and
   every value that differs between the two lives in `platformProfile()`
   (src/parakeet.ts) - the single seam, pure with five explicit inputs
   (platform, arch, homeDir, localAppData, systemRoot), resolved once per
   process as `hostProfile`; no platform-conditional constant or branch
-  exists outside it. Dirs: `%LOCALAPPDATA%\opencode-dictation\{sherpa,models}`
-  on Windows vs `~/Library/Application Support/opencode-dictation/{sherpa,models}`
+  exists outside it. Dirs: `%LOCALAPPDATA%\opencode-desktop-dictation\{sherpa,models}`
+  on Windows vs `~/Library/Application Support/opencode-desktop-dictation/{sherpa,models}`
   on macOS - deliberately NOT the legacy whisper runtime dir (`...\bin`).
   Binaries: `sherpa-onnx-offline[.exe]` and
   `sherpa-onnx-offline-websocket-server[.exe]`; the runtime asset is split per

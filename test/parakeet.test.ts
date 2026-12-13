@@ -294,8 +294,8 @@ const DARWIN_INPUTS = {
 test("the win32 x64 profile is exactly the Windows install the plugin ships", () => {
   assert.deepEqual(platformProfile(WIN_INPUTS), {
     isDarwin: false,
-    runtimeDir: "C:\\Users\\tester\\AppData\\Local\\opencode-dictation\\sherpa",
-    modelsDir: "C:\\Users\\tester\\AppData\\Local\\opencode-dictation\\models",
+    runtimeDir: "C:\\Users\\tester\\AppData\\Local\\opencode-desktop-dictation\\sherpa",
+    modelsDir: "C:\\Users\\tester\\AppData\\Local\\opencode-desktop-dictation\\models",
     engineBinary: "sherpa-onnx-offline.exe",
     serverBinary: "sherpa-onnx-offline-websocket-server.exe",
     runtimeAsset: "sherpa-onnx-v2.0.4-win-x64-shared-MD-Release-no-tts.tar.bz2",
@@ -310,8 +310,8 @@ test("the win32 x64 profile is exactly the Windows install the plugin ships", ()
 test("the win32 arm64 profile differs from x64 only in the runtime asset", () => {
   assert.deepEqual(platformProfile({ ...WIN_INPUTS, arch: "arm64" }), {
     isDarwin: false,
-    runtimeDir: "C:\\Users\\tester\\AppData\\Local\\opencode-dictation\\sherpa",
-    modelsDir: "C:\\Users\\tester\\AppData\\Local\\opencode-dictation\\models",
+    runtimeDir: "C:\\Users\\tester\\AppData\\Local\\opencode-desktop-dictation\\sherpa",
+    modelsDir: "C:\\Users\\tester\\AppData\\Local\\opencode-desktop-dictation\\models",
     engineBinary: "sherpa-onnx-offline.exe",
     serverBinary: "sherpa-onnx-offline-websocket-server.exe",
     runtimeAsset: "sherpa-onnx-v2.0.4-win-arm64-shared-MD-Release-no-tts.tar.bz2",
@@ -326,8 +326,8 @@ test("the win32 arm64 profile differs from x64 only in the runtime asset", () =>
 test("the darwin arm64 profile installs under Application Support, no .exe names", () => {
   assert.deepEqual(platformProfile(DARWIN_INPUTS), {
     isDarwin: true,
-    runtimeDir: "/Users/tester/Library/Application Support/opencode-dictation/sherpa",
-    modelsDir: "/Users/tester/Library/Application Support/opencode-dictation/models",
+    runtimeDir: "/Users/tester/Library/Application Support/opencode-desktop-dictation/sherpa",
+    modelsDir: "/Users/tester/Library/Application Support/opencode-desktop-dictation/models",
     engineBinary: "sherpa-onnx-offline",
     serverBinary: "sherpa-onnx-offline-websocket-server",
     runtimeAsset: "sherpa-onnx-v2.0.4-osx-arm64-shared-no-tts.tar.bz2",
@@ -342,8 +342,8 @@ test("the darwin arm64 profile installs under Application Support, no .exe names
 test("the darwin x64 profile differs from arm64 only in the runtime asset", () => {
   assert.deepEqual(platformProfile({ ...DARWIN_INPUTS, arch: "x64" }), {
     isDarwin: true,
-    runtimeDir: "/Users/tester/Library/Application Support/opencode-dictation/sherpa",
-    modelsDir: "/Users/tester/Library/Application Support/opencode-dictation/models",
+    runtimeDir: "/Users/tester/Library/Application Support/opencode-desktop-dictation/sherpa",
+    modelsDir: "/Users/tester/Library/Application Support/opencode-desktop-dictation/models",
     engineBinary: "sherpa-onnx-offline",
     serverBinary: "sherpa-onnx-offline-websocket-server",
     runtimeAsset: "sherpa-onnx-v2.0.4-osx-x64-shared-no-tts.tar.bz2",
@@ -390,7 +390,10 @@ test("the Windows profile falls back to the hardcoded constants when the env inp
   // C:\Windows. The fallbacks live inside the profile now; the values must
   // not drift.
   const profile = platformProfile({ platform: "win32", arch: "x64", homeDir: "C:\\Users\\tester" });
-  assert.equal(profile.runtimeDir, "C:\\Users\\tester\\AppData\\Local\\opencode-dictation\\sherpa");
+  assert.equal(
+    profile.runtimeDir,
+    "C:\\Users\\tester\\AppData\\Local\\opencode-desktop-dictation\\sherpa",
+  );
   assert.equal(profile.tarPath, "C:\\Windows\\System32\\tar.exe");
 });
 
@@ -404,6 +407,9 @@ test("an undefined platform keeps the Windows profile (the sandbox has no proces
     systemRoot: "C:\\Windows",
   });
   assert.equal(profile.engineBinary, "sherpa-onnx-offline.exe");
-  assert.equal(profile.runtimeDir, "C:\\Users\\tester\\AppData\\Local\\opencode-dictation\\sherpa");
+  assert.equal(
+    profile.runtimeDir,
+    "C:\\Users\\tester\\AppData\\Local\\opencode-desktop-dictation\\sherpa",
+  );
   assert.equal(profile.isDarwin, false);
 });

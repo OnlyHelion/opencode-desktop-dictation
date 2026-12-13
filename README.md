@@ -27,8 +27,8 @@ no audio leaves your machine.
 - Nothing else: on first dictation the sherpa-onnx runtime (roughly 28-34 MB by platform and
   architecture) and the Parakeet speech model (~487 MB) are each downloaded once behind a
   confirmation dialog, checksum-verified against the release's reported digest, and extracted
-  into the plugin's per-user app data: `%LOCALAPPDATA%\opencode-dictation` on Windows or
-  `~/Library/Application Support/opencode-dictation` on macOS, each with a `sherpa` (runtime)
+  into the plugin's per-user app data: `%LOCALAPPDATA%\opencode-desktop-dictation` on Windows or
+  `~/Library/Application Support/opencode-desktop-dictation` on macOS, each with a `sherpa` (runtime)
   and `models` subdirectory.
 
 ## Install

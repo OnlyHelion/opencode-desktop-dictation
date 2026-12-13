@@ -96,7 +96,7 @@ export function platformProfile(inputs: PlatformProfileInputs): PlatformProfile 
     // The macOS-conventional per-user app data: the one-for-one mirror of
     // the Windows local-app-data semantics (spec #35). The Windows env
     // inputs are ignored here.
-    const appData = join(homeDir, "Library", "Application Support", "opencode-dictation");
+    const appData = join(homeDir, "Library", "Application Support", "opencode-desktop-dictation");
     const tarPath = "/usr/bin/tar";
     return {
       isDarwin: true,
@@ -113,7 +113,10 @@ export function platformProfile(inputs: PlatformProfileInputs): PlatformProfile 
       killSignal: "SIGKILL",
     };
   }
-  const appData = join(localAppData ?? join(homeDir, "AppData", "Local"), "opencode-dictation");
+  const appData = join(
+    localAppData ?? join(homeDir, "AppData", "Local"),
+    "opencode-desktop-dictation",
+  );
   return {
     isDarwin: false,
     runtimeDir: join(appData, "sherpa"),
@@ -264,7 +267,10 @@ async function fetchReleaseAsset(
   const response = await fetch(
     `https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/tags/${tag}`,
     {
-      headers: { Accept: "application/vnd.github+json", "User-Agent": "opencode-dictation" },
+      headers: {
+        Accept: "application/vnd.github+json",
+        "User-Agent": "opencode-desktop-dictation",
+      },
     },
   );
   if (!response.ok) throw new Error(`${what} release lookup failed: HTTP ${response.status}`);
@@ -358,7 +364,7 @@ async function downloadAndExtract<T>(
   afterExtract: () => T,
 ): Promise<T> {
   fs.mkdirSync(dir, { recursive: true });
-  const staging = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-dictation-"));
+  const staging = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-desktop-dictation-"));
   const archive = path.join(staging, asset.name);
   try {
     await downloadVerified(asset, archive, what);
@@ -582,7 +588,7 @@ export async function transcribe(
   wav: Uint8Array,
   input: { binary: string; model: ModelBundle; threads: number },
 ): Promise<string> {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-dictation-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-desktop-dictation-"));
   const file = path.join(dir, "recording.wav");
   try {
     assertWav(wav);
