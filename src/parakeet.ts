@@ -39,9 +39,10 @@ const RUNTIME_RELEASE = "v2.0.4";
 // The one home for every value that differs between Windows and macOS
 // (spec #35, ticket #36): the install dirs, the engine and live-server
 // binary names, the runtime asset per platform and arch, the extraction
-// tool, the physical-cores detection command, the engine kill signal and
-// the platform fact itself (isDarwin - ticket #39's live gate keys on it,
-// so no consumer ever compares a platform string outside this profile).
+// tool and its missing-tar quote, the physical-cores detection command,
+// the engine kill signal and the platform fact itself (isDarwin - ticket
+// #39's live gate keys on it, so no consumer ever compares a platform
+// string outside this profile).
 // Pure - explicit inputs only, no ambient reads; the glue (hostProfile)
 // reads process/os/env once and passes the values in. darwin is the only
 // alternative profile: every other platform - including the window
@@ -71,6 +72,10 @@ export interface PlatformProfile {
   serverBinary: string;
   runtimeAsset: string;
   tarPath: string;
+  // The readable quote for extract()'s missing-tar (ENOENT) path. The
+  // platform-conditional wording lives here (the seam invariant): a macOS
+  // user with a missing or broken tar is never told a Windows requirement.
+  tarMissingMessage: string;
   coresCommand: string;
   killSignal: NodeJS.Signals;
 }
@@ -92,6 +97,7 @@ export function platformProfile(inputs: PlatformProfileInputs): PlatformProfile 
     // the Windows local-app-data semantics (spec #35). The Windows env
     // inputs are ignored here.
     const appData = join(homeDir, "Library", "Application Support", "opencode-dictation");
+    const tarPath = "/usr/bin/tar";
     return {
       isDarwin: true,
       runtimeDir: join(appData, "sherpa"),
@@ -99,7 +105,10 @@ export function platformProfile(inputs: PlatformProfileInputs): PlatformProfile 
       engineBinary: "sherpa-onnx-offline",
       serverBinary: "sherpa-onnx-offline-websocket-server",
       runtimeAsset: `sherpa-onnx-${RUNTIME_RELEASE}-osx-${assetArch}-shared-no-tts.tar.bz2`,
-      tarPath: "/usr/bin/tar",
+      tarPath,
+      // macOS ships tar in every release: a missing or broken copy means a
+      // damaged system, not a missing feature to install.
+      tarMissingMessage: `Could not run ${tarPath}; macOS ships tar in every release, so a missing or broken copy means a damaged system`,
       coresCommand: "sysctl -n hw.physicalcpu",
       killSignal: "SIGKILL",
     };
@@ -113,6 +122,10 @@ export function platformProfile(inputs: PlatformProfileInputs): PlatformProfile 
     serverBinary: "sherpa-onnx-offline-websocket-server.exe",
     runtimeAsset: `sherpa-onnx-${RUNTIME_RELEASE}-win-${assetArch}-shared-MD-Release-no-tts.tar.bz2`,
     tarPath: join(systemRoot ?? "C:\\Windows", "System32", "tar.exe"),
+    // Byte-identical to the message the plugin shipped before the profile
+    // (the Windows byte-identity requirement): Windows 10 1803+ ships
+    // tar.exe, so a missing one means an older Windows.
+    tarMissingMessage: "Could not run tar.exe; Windows 10 version 1803 or later is required",
     coresCommand:
       'powershell -NoProfile -Command "(Get-CimInstance Win32_Processor | Measure-Object NumberOfCores -Sum).Sum"',
     killSignal: "SIGKILL",
@@ -323,8 +336,11 @@ async function extract(archive: string, dir: string): Promise<void> {
       EXTRACTION_TIMEOUT_MS,
     );
   } catch (err) {
+    // The missing-tar quote is the profile's (every platform-conditional
+    // string lives there - no inline platform branch here): each platform
+    // is told its own requirement, readably (spec story 21, ticket #39).
     if ((err as NodeJS.ErrnoException)?.code === "ENOENT")
-      throw new Error("Could not run tar.exe; Windows 10 version 1803 or later is required");
+      throw new Error(hostProfile.tarMissingMessage);
     throw err;
   }
   if (extracted.code !== 0)

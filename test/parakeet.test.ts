@@ -291,7 +291,7 @@ const DARWIN_INPUTS = {
   systemRoot: "C:\\Windows",
 };
 
-test("the win32 x64 profile is exactly the Windows install the plugin ships today", () => {
+test("the win32 x64 profile is exactly the Windows install the plugin ships", () => {
   assert.deepEqual(platformProfile(WIN_INPUTS), {
     isDarwin: false,
     runtimeDir: "C:\\Users\\tester\\AppData\\Local\\opencode-dictation\\sherpa",
@@ -300,6 +300,7 @@ test("the win32 x64 profile is exactly the Windows install the plugin ships toda
     serverBinary: "sherpa-onnx-offline-websocket-server.exe",
     runtimeAsset: "sherpa-onnx-v2.0.4-win-x64-shared-MD-Release-no-tts.tar.bz2",
     tarPath: "C:\\Windows\\System32\\tar.exe",
+    tarMissingMessage: "Could not run tar.exe; Windows 10 version 1803 or later is required",
     coresCommand:
       'powershell -NoProfile -Command "(Get-CimInstance Win32_Processor | Measure-Object NumberOfCores -Sum).Sum"',
     killSignal: "SIGKILL",
@@ -315,6 +316,7 @@ test("the win32 arm64 profile differs from x64 only in the runtime asset", () =>
     serverBinary: "sherpa-onnx-offline-websocket-server.exe",
     runtimeAsset: "sherpa-onnx-v2.0.4-win-arm64-shared-MD-Release-no-tts.tar.bz2",
     tarPath: "C:\\Windows\\System32\\tar.exe",
+    tarMissingMessage: "Could not run tar.exe; Windows 10 version 1803 or later is required",
     coresCommand:
       'powershell -NoProfile -Command "(Get-CimInstance Win32_Processor | Measure-Object NumberOfCores -Sum).Sum"',
     killSignal: "SIGKILL",
@@ -330,6 +332,8 @@ test("the darwin arm64 profile installs under Application Support, no .exe names
     serverBinary: "sherpa-onnx-offline-websocket-server",
     runtimeAsset: "sherpa-onnx-v2.0.4-osx-arm64-shared-no-tts.tar.bz2",
     tarPath: "/usr/bin/tar",
+    tarMissingMessage:
+      "Could not run /usr/bin/tar; macOS ships tar in every release, so a missing or broken copy means a damaged system",
     coresCommand: "sysctl -n hw.physicalcpu",
     killSignal: "SIGKILL",
   });
@@ -344,9 +348,27 @@ test("the darwin x64 profile differs from arm64 only in the runtime asset", () =
     serverBinary: "sherpa-onnx-offline-websocket-server",
     runtimeAsset: "sherpa-onnx-v2.0.4-osx-x64-shared-no-tts.tar.bz2",
     tarPath: "/usr/bin/tar",
+    tarMissingMessage:
+      "Could not run /usr/bin/tar; macOS ships tar in every release, so a missing or broken copy means a damaged system",
     coresCommand: "sysctl -n hw.physicalcpu",
     killSignal: "SIGKILL",
   });
+});
+
+test("the missing-tar quote is the shipped Windows string and an honest macOS one", () => {
+  // extract()'s ENOENT path quotes this (spec story 21 / ticket #39). The
+  // win32 wording is byte-identical to the string the plugin shipped
+  // before the profile; the darwin wording names ITS tar path (from the
+  // profile, so it cannot drift) and a macOS-appropriate clause - the
+  // Windows sentence must never reach a Mac.
+  assert.equal(
+    platformProfile(WIN_INPUTS).tarMissingMessage,
+    "Could not run tar.exe; Windows 10 version 1803 or later is required",
+  );
+  const darwin = platformProfile(DARWIN_INPUTS);
+  assert.ok(darwin.tarMissingMessage.includes(darwin.tarPath));
+  assert.ok(darwin.tarMissingMessage.includes("macOS"));
+  assert.ok(!darwin.tarMissingMessage.includes("Windows"));
 });
 
 test("the profile normalizes arch to x64 unless it is arm64, on both platforms", () => {
@@ -363,7 +385,7 @@ test("the profile normalizes arch to x64 unless it is arm64, on both platforms",
   );
 });
 
-test("the Windows profile falls back the way the hardcoded constants did", () => {
+test("the Windows profile falls back to the hardcoded constants when the env inputs are missing", () => {
   // Today's glue: LOCALAPPDATA ?? <home>\AppData\Local and SystemRoot ??
   // C:\Windows. The fallbacks live inside the profile now; the values must
   // not drift.
