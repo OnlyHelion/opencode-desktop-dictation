@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -22,3 +23,33 @@ jobs:
       - run: npm run bundle
       - name: dist/ matches the source
         run: git diff --exit-code -- dist/ || (echo "Run npm run bundle and commit dist/" && exit 1)
+
+  # Ticket #38: the provisioning pipeline proven on real Apple Silicon on
+  # every push and PR - the plugin's own code path (src/parakeet.ts), not a
+  # workflow re-implementation. A few minutes; no model bundle needed.
+  macos-smoke:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - name: Provision and verify the runtime on macOS arm64
+        run: node scripts/ci-smoke-probe.ts
+
+  # Ticket #38: on-demand end-to-end decode (manual trigger only) - pinned
+  # model bundle + the committed fixture + the production engine arguments.
+  macos-full-decode:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - name: Decode the fixture with the production engine arguments
+        run: node scripts/ci-decode-probe.ts
