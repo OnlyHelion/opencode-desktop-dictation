@@ -28,6 +28,7 @@ import {
   findModelBundle,
   findRuntimeBinary,
   hasDecodableSamples,
+  hostProfile,
   parakeetThreads,
   transcribe,
   type ModelBundle,
@@ -35,9 +36,10 @@ import {
 import { SOUND_LEVEL } from "./recorder.ts";
 import { HEADER_BYTES, MAX_SECONDS, SAMPLE_RATE, trimTrailingSilence } from "./wav.ts";
 
-// Windows-only: the binary name is always the .exe form. It ships in the same
-// runtime tarball as sherpa-onnx-offline.exe (zero new downloads).
-const SERVER_BINARY = "sherpa-onnx-offline-websocket-server.exe";
+// The binary name comes from the platform profile (the .exe form on
+// Windows). It ships in the same runtime tarball as the CLI engine (zero
+// new downloads).
+const SERVER_BINARY = hostProfile.serverBinary;
 
 // The server loads the model before it accepts a connection (TCP accept =
 // ready). The spike measured ~2.6 s on the default double-load; with
@@ -390,9 +392,11 @@ function attachSlotHandlers(next: Slot): void {
 
 function killProc(proc: ChildProcess): void {
   try {
-    // Default signal: Windows maps it to TerminateProcess, which reclaims the
-    // server (and its RAM) immediately.
-    proc.kill();
+    // The profile's kill signal, SIGKILL: Windows maps it to
+    // TerminateProcess - the same immediate hard kill as the default signal
+    // (probe-verified, and no consumer reads the close event's signal) -
+    // and macOS delivers it directly: exact parity (spec #35).
+    proc.kill(hostProfile.killSignal);
   } catch {
     // The process is already gone; nothing to clean up.
   }

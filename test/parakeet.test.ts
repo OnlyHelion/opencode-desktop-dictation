@@ -16,6 +16,7 @@ import {
   hasModelFiles,
   modelFilesIn,
   parseSherpaOutput,
+  platformProfile,
   stripAnsi,
   transcribe,
   writeVerified,
@@ -255,4 +256,121 @@ test("transcribe treats a too-short recording as no speech, without the engine",
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// The platform profile (spec #35, ticket #36): the one home for every value
+// that differs between Windows and macOS. Pure function, explicit inputs -
+// the tests pin all four real targets against known-good literals: the
+// Windows expectations are the hardcoded constants the plugin shipped with
+// (the ticket's byte-identical requirement), the macOS values were verified
+// against the pinned v2.0.4 osx tarballs (downloaded and inspected: layout,
+// exec bits, Mach-O headers).
+// ---------------------------------------------------------------------------
+
+const WIN_INPUTS = {
+  platform: "win32",
+  arch: "x64",
+  homeDir: "C:\\Users\\tester",
+  localAppData: "C:\\Users\\tester\\AppData\\Local",
+  systemRoot: "C:\\Windows",
+};
+// The Windows env inputs are present on purpose: darwin must IGNORE them
+// (its dirs come from homeDir alone).
+const DARWIN_INPUTS = {
+  platform: "darwin",
+  arch: "arm64",
+  homeDir: "/Users/tester",
+  localAppData: "C:\\Users\\tester\\AppData\\Local",
+  systemRoot: "C:\\Windows",
+};
+
+test("the win32 x64 profile is exactly the Windows install the plugin ships today", () => {
+  assert.deepEqual(platformProfile(WIN_INPUTS), {
+    runtimeDir: "C:\\Users\\tester\\AppData\\Local\\opencode-dictation\\sherpa",
+    modelsDir: "C:\\Users\\tester\\AppData\\Local\\opencode-dictation\\models",
+    engineBinary: "sherpa-onnx-offline.exe",
+    serverBinary: "sherpa-onnx-offline-websocket-server.exe",
+    runtimeAsset: "sherpa-onnx-v2.0.4-win-x64-shared-MD-Release-no-tts.tar.bz2",
+    tarPath: "C:\\Windows\\System32\\tar.exe",
+    coresCommand:
+      'powershell -NoProfile -Command "(Get-CimInstance Win32_Processor | Measure-Object NumberOfCores -Sum).Sum"',
+    killSignal: "SIGKILL",
+  });
+});
+
+test("the win32 arm64 profile differs from x64 only in the runtime asset", () => {
+  assert.deepEqual(platformProfile({ ...WIN_INPUTS, arch: "arm64" }), {
+    runtimeDir: "C:\\Users\\tester\\AppData\\Local\\opencode-dictation\\sherpa",
+    modelsDir: "C:\\Users\\tester\\AppData\\Local\\opencode-dictation\\models",
+    engineBinary: "sherpa-onnx-offline.exe",
+    serverBinary: "sherpa-onnx-offline-websocket-server.exe",
+    runtimeAsset: "sherpa-onnx-v2.0.4-win-arm64-shared-MD-Release-no-tts.tar.bz2",
+    tarPath: "C:\\Windows\\System32\\tar.exe",
+    coresCommand:
+      'powershell -NoProfile -Command "(Get-CimInstance Win32_Processor | Measure-Object NumberOfCores -Sum).Sum"',
+    killSignal: "SIGKILL",
+  });
+});
+
+test("the darwin arm64 profile installs under Application Support, no .exe names", () => {
+  assert.deepEqual(platformProfile(DARWIN_INPUTS), {
+    runtimeDir: "/Users/tester/Library/Application Support/opencode-dictation/sherpa",
+    modelsDir: "/Users/tester/Library/Application Support/opencode-dictation/models",
+    engineBinary: "sherpa-onnx-offline",
+    serverBinary: "sherpa-onnx-offline-websocket-server",
+    runtimeAsset: "sherpa-onnx-v2.0.4-osx-arm64-shared-no-tts.tar.bz2",
+    tarPath: "/usr/bin/tar",
+    coresCommand: "sysctl -n hw.physicalcpu",
+    killSignal: "SIGKILL",
+  });
+});
+
+test("the darwin x64 profile differs from arm64 only in the runtime asset", () => {
+  assert.deepEqual(platformProfile({ ...DARWIN_INPUTS, arch: "x64" }), {
+    runtimeDir: "/Users/tester/Library/Application Support/opencode-dictation/sherpa",
+    modelsDir: "/Users/tester/Library/Application Support/opencode-dictation/models",
+    engineBinary: "sherpa-onnx-offline",
+    serverBinary: "sherpa-onnx-offline-websocket-server",
+    runtimeAsset: "sherpa-onnx-v2.0.4-osx-x64-shared-no-tts.tar.bz2",
+    tarPath: "/usr/bin/tar",
+    coresCommand: "sysctl -n hw.physicalcpu",
+    killSignal: "SIGKILL",
+  });
+});
+
+test("the profile normalizes arch to x64 unless it is arm64, on both platforms", () => {
+  // The asset-name arch policy from before the profile (anything that is not
+  // arm64 got x64), now the profile's for both platforms. The window
+  // sandbox passes undefined arch; the fallback holds there too.
+  assert.equal(
+    platformProfile({ ...WIN_INPUTS, arch: undefined }).runtimeAsset,
+    "sherpa-onnx-v2.0.4-win-x64-shared-MD-Release-no-tts.tar.bz2",
+  );
+  assert.equal(
+    platformProfile({ ...DARWIN_INPUTS, arch: "ia32" }).runtimeAsset,
+    "sherpa-onnx-v2.0.4-osx-x64-shared-no-tts.tar.bz2",
+  );
+});
+
+test("the Windows profile falls back the way the hardcoded constants did", () => {
+  // Today's glue: LOCALAPPDATA ?? <home>\AppData\Local and SystemRoot ??
+  // C:\Windows. The fallbacks live inside the profile now; the values must
+  // not drift.
+  const profile = platformProfile({ platform: "win32", arch: "x64", homeDir: "C:\\Users\\tester" });
+  assert.equal(profile.runtimeDir, "C:\\Users\\tester\\AppData\\Local\\opencode-dictation\\sherpa");
+  assert.equal(profile.tarPath, "C:\\Windows\\System32\\tar.exe");
+});
+
+test("an undefined platform keeps the Windows profile (the sandbox has no process)", () => {
+  // The bundle is evaluated in the window sandbox without `process`; the
+  // profile must not throw there and keeps the Windows values (none of
+  // them are consumed in the sandbox anyway).
+  const profile = platformProfile({
+    homeDir: "C:\\Users\\tester",
+    localAppData: "C:\\Users\\tester\\AppData\\Local",
+    systemRoot: "C:\\Windows",
+  });
+  assert.equal(profile.engineBinary, "sherpa-onnx-offline.exe");
+  assert.equal(profile.runtimeDir, "C:\\Users\\tester\\AppData\\Local\\opencode-dictation\\sherpa");
 });
