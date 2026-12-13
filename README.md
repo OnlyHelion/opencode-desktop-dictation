@@ -39,15 +39,15 @@ Latest from the default branch:
 opencode plugin add github:OnlyHelion/opencode-voice-dictation
 ```
 
-Or a pinned release - name the git tag of the version you want (the newest is `v0.6.2`):
+Or a pinned release - name the git tag of the version you want (the newest is `v0.7.0`):
 
 ```bash
-opencode plugin add github:OnlyHelion/opencode-voice-dictation#v0.6.2
+opencode plugin add github:OnlyHelion/opencode-voice-dictation#v0.7.0
 ```
 
 Both stay on the version they installed until you run `opencode plugin update`. To move with the
 branch or a semver range instead - so OpenCode checks for updates on startup and every 24 hours -
-install with `#main` or `#semver:^0.6`.
+install with `#main` or `#semver:^0.7`.
 
 Then restart Desktop. To load from a local checkout instead, put the repo's absolute path in the `plugins`
 list of `~/.config/opencode/opencode.jsonc`.
