@@ -8,27 +8,30 @@
 </a>
 
 Offline voice dictation and speech to text for the [OpenCode](https://opencode.ai) Desktop app on
-Windows. Recognition is fully local - [Parakeet TDT 0.6b v3](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models)
+Windows and macOS. Recognition is fully local - [Parakeet TDT 0.6b v3](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models)
 decoded by [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) at roughly 27x realtime on CPU - so
 no audio leaves your machine.
 
 ![Mock of dictating a message into the OpenCode prompt](assets/demo.gif)
 
-- No audio leaves the machine: everything runs locally on your PC.
+- No audio leaves the machine: everything runs locally on it.
 - Push-to-talk, live dictation and auto-send options.
 - One fixed model covering 25 European languages; nothing to configure.
 - Desktop app only. It does not run in the terminal UI.
 
 ## Requirements
 
-- Windows 10 version 1803 or later (the system `tar` unpacks the downloads)
+- Windows 10 version 1803 or later, or macOS 11 or later (Apple Silicon or Intel) - the system
+  `tar` unpacks the downloads, and macOS always ships `/usr/bin/tar`
 - OpenCode Desktop 2.2.5 or later
-- Nothing else: on first dictation the sherpa-onnx runtime (~27 MB) and the Parakeet speech model
-  (~465 MB) are each downloaded once behind a confirmation dialog, checksum-verified against the
-  release's reported digest, and extracted into `%LOCALAPPDATA%\opencode-dictation\sherpa` and
-  `%LOCALAPPDATA%\opencode-dictation\models`.
+- Nothing else: on first dictation the sherpa-onnx runtime (roughly 27-34 MB by platform and
+  architecture) and the Parakeet speech model (~465 MB) are each downloaded once behind a
+  confirmation dialog, checksum-verified against the release's reported digest, and extracted
+  into the plugin's per-user app data: `%LOCALAPPDATA%\opencode-dictation` on Windows or
+  `~/Library/Application Support/opencode-dictation` on macOS, each with a `sherpa` (runtime)
+  and `models` subdirectory.
 
-## Install on Windows
+## Install
 
 Latest from the default branch:
 
@@ -36,24 +39,25 @@ Latest from the default branch:
 opencode plugin add github:OnlyHelion/opencode-voice-dictation
 ```
 
-Or a pinned release - name the git tag of the version you want (the newest is `v0.6.2`):
+Or a pinned release - name the git tag of the version you want (the newest is `v0.7.0`):
 
 ```bash
-opencode plugin add github:OnlyHelion/opencode-voice-dictation#v0.6.2
+opencode plugin add github:OnlyHelion/opencode-voice-dictation#v0.7.0
 ```
 
 Both stay on the version they installed until you run `opencode plugin update`. To move with the
 branch or a semver range instead - so OpenCode checks for updates on startup and every 24 hours -
-install with `#main` or `#semver:^0.6`.
+install with `#main` or `#semver:^0.7`.
 
 Then restart Desktop. To load from a local checkout instead, put the repo's absolute path in the `plugins`
 list of `~/.config/opencode/opencode.jsonc`.
 
 ## How to dictate
 
-Press `Ctrl+D` to start recording, and again to stop. A plain `Enter` also stops, and
-so does clicking the status pill; in push-to-talk, letting go of the shortcut stops. During the final pass,
-`Enter` is held back so the finished transcript is what sends. The transcript is inserted at the cursor.
+Press `Ctrl+D` on Windows or `Cmd+D` on macOS to start recording, and again to stop. A plain `Enter`
+also stops, and so does clicking the status pill; in push-to-talk, letting go of the shortcut stops.
+During the final pass, `Enter` is held back so the finished transcript is what sends. The transcript
+is inserted at the cursor.
 With **Live dictation** on, words appear as you speak instead (see [Live dictation](#live-dictation)).
 Change the key in **Settings → Shortcuts**.
 
@@ -65,17 +69,17 @@ recording also shows a one-time **Dictation settings** pill. Recordings stop at 
 
 Open **Settings → Dictation**.
 
-| Setting            | Default        | What it does                                                                                                        |
-| ------------------ | -------------- | ------------------------------------------------------------------------------------------------------------------- |
-| Shortcut           | `Ctrl+D`       | Change it in **Settings → Shortcuts**, under Dictation: record / transcribe.                                        |
-| Push-to-talk       | Off            | Hold the shortcut while you talk, and let go to stop. Off: press once to start, once to stop.                       |
-| Send automatically | Off            | Send the transcript as soon as it is ready.                                                                         |
-| Live dictation     | Off            | Show words as you speak: they land at your cursor and refine when you stop (see [Live dictation](#live-dictation)). |
-| Input device       | System default | Which microphone to record from. System default follows your OS setting.                                            |
+| Setting            | Default            | What it does                                                                                                        |
+| ------------------ | ------------------ | ------------------------------------------------------------------------------------------------------------------- |
+| Shortcut           | `Ctrl+D` / `Cmd+D` | Change it in **Settings → Shortcuts**, under Dictation: record / transcribe.                                        |
+| Push-to-talk       | Off                | Hold the shortcut while you talk, and let go to stop. Off: press once to start, once to stop.                       |
+| Send automatically | Off                | Send the transcript as soon as it is ready.                                                                         |
+| Live dictation     | Off                | Show words as you speak: they land at your cursor and refine when you stop (see [Live dictation](#live-dictation)). |
+| Input device       | System default     | Which microphone to record from. System default follows your OS setting.                                            |
 
 ## How offline recognition works
 
-- A spawned `sherpa-onnx-offline.exe` process runs the Parakeet model over the WAV. There is no model
+- A spawned `sherpa-onnx-offline` process (`.exe` on Windows) runs the Parakeet model over the WAV. There is no model
   picker and no language setting - the model covers 25 European languages and detects the language
   from the audio.
 - Recordings stop at 5 minutes. The engine decodes audio reliably up to roughly 400 s (395 s decodes;
@@ -110,16 +114,17 @@ composer every couple of seconds, and the final pass after you stop refines it.
 ## Why local, in-app dictation
 
 - **Private and offline.** Cloud speech-to-text services and dictation apps ship your audio
-  somewhere; this plugin never does. Recognition runs in a local `sherpa-onnx` process on your PC.
+  somewhere; this plugin never does. Recognition runs in a local `sherpa-onnx` process on your machine.
 - **In-app, not system-wide.** Words land in the OpenCode Desktop prompt at your cursor - a
   Wispr Flow-style experience inside OpenCode, without a system-wide app, a subscription or an
   extra install. It complements system-wide dictation tools (including OpenCode's own hex app)
   instead of replacing them.
-- **Honest limits.** Windows only; Desktop app only, no terminal UI; one fixed model (25 European
-  languages, detected from the audio); recordings capped at 5 minutes.
+- **Honest limits.** Windows and macOS; Desktop app only, no terminal UI; one fixed model (25 European
+  languages, detected from the audio); recordings capped at 5 minutes. macOS support is
+  CI-smoke-tested on Apple Silicon; real-world use unverified.
 
 ## Credits
 
 Based on [qonto/opencode-dictation](https://github.com/qonto/opencode-dictation) by
-[Qonto](https://github.com/qonto), MIT licensed. Windows support, the Parakeet (sherpa-onnx)
+[Qonto](https://github.com/qonto), MIT licensed. Windows and macOS support, the Parakeet (sherpa-onnx)
 engine, and live dictation were added in this project.

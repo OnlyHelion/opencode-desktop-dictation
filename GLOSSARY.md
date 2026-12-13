@@ -1,6 +1,6 @@
 # Opencode Dictation
 
-Windows-only OpenCode Desktop plugin: microphone speech to transcript text in
+Windows and macOS OpenCode Desktop plugin: microphone speech to transcript text in
 the composer, via the Parakeet engine (sherpa-onnx).
 
 ## Language
