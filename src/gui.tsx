@@ -814,6 +814,11 @@ export default Plugin.define({
         // failed start means one toast and a final-only session (the final
         // pass still delivers); transcribeUtterance waits out the warm-up.
         void warmServer(liveSession);
+      } else {
+        // Without live dictation the same warm-up hides the model load (~1.3 s)
+        // behind the speech, so the final pass only waits for the decode. No
+        // toast on failure: the final pass falls back to the CLI.
+        void engine.startLiveServer().catch(() => {});
       }
     };
 

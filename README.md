@@ -80,18 +80,21 @@ Open **Settings → Dictation**.
 
 ## How offline recognition works
 
-- A spawned `sherpa-onnx-offline` process (`.exe` on Windows) runs the Parakeet model over the WAV. There is no model
-  picker and no language setting - the model covers 25 European languages and detects the language
+- A local `sherpa-onnx` server process loads the Parakeet model while you speak and transcribes the recording
+  when you stop; if it is unavailable, a one-shot `sherpa-onnx-offline` process does the job. There is no
+  model picker and no language setting - the model covers 25 European languages and detects the language
   from the audio.
+- The engine is given a built-in list of coding terms (such as `oxlint`, `kubectl` and `tRPC`), so it
+  recognises more of them. The list is in [src/hints.ts](src/hints.ts).
 - Recordings stop at 5 minutes. The engine decodes audio reliably up to roughly 400 s (395 s decodes;
   405 s crashes), so the cap keeps every recording inside what the model handles. A full 5-minute
   recording decodes in roughly 18 s worst case on CPU (the ~27x realtime figure above is the
   typical rate); the final pass has a 120 s timeout. Engine
   failures (crash, timeout, missing install) surface as toast messages quoting the failure.
 - Digital silence decodes to empty text, which shows as a **No speech detected** toast instead of garbage.
-- Recordings pass through a fixed x8 input gain before transcription, so the engine's effective sensitivity
-  floor is roughly 8x lower and soft words transcribe. Words below that floor can still be dropped - the
-  floor depends on the surrounding audio.
+- Quiet passages are raised up to 8x before transcription, so the engine's effective sensitivity floor is
+  roughly 8x lower and soft words transcribe; louder speech is raised only as far as it fits without
+  clipping. Words below that floor can still be dropped - the floor depends on the surrounding audio.
 - Engine memory scales with recording length (a bounded high-water mark; worst case around 7-8 GB peak
   on near-cap decodes) and is released within about two minutes of idle, stop or cancel.
 - If OpenCode is hard-killed or crashes, a watchdog (a named pipe on Windows, a FIFO on macOS) kills
