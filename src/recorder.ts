@@ -1,3 +1,4 @@
+import { INPUT_GAIN, levelSpeech } from "./level.ts";
 import { SAMPLE_RATE, encodeWav } from "./wav.ts";
 
 // RMS above this counts as sound: the composer pill's heard indicator uses it
@@ -5,21 +6,6 @@ import { SAMPLE_RATE, encodeWav } from "./wav.ts";
 // the final-pass trim read the same threshold, so it lives here, next to the
 // level it gates.
 export const SOUND_LEVEL = 0.01;
-
-// Fixed x8 input gain, ahead of every audio path (issue #16). Parakeet drops
-// trailing words at peaks <= 0.010, inconsistently by context; a fixed
-// multiplicative gain lifts them above the model's floor and above SOUND_LEVEL
-// without touching normal-volume speech. Probe-measured on the real engine:
-// the normal-volume transcript is identical and tick-to-tick churn is
-// unchanged - a fixed gain is per-sample invariant. Whole-buffer normalisation
-// was the rejected alternative: a loud passage attenuates the quiet tail.
-// One gain node covers the tap + analyser + MediaStreamDestination, so the
-// live draft, the final WAV, the gate and the heard indicator all hear one
-// signal. Residuals: the model's floor is context-dependent (peaks at 0.007
-// still drop), and samples above 1.0 hard-clip at encode/render (TTS proved
-// the transcript invariant under it; a soft limiter is the fallback if real
-// voices distort).
-export const INPUT_GAIN = 8;
 
 export interface Recording {
   // Mic loudness, as RMS from 0 to 1.
@@ -32,9 +18,10 @@ export interface Recording {
 // the final pass. The analyser meter stays: the composer pill shows sound
 // from it. When `options.onSamples` is given, the same stream is also tapped
 // for live dictation (see below); without it there is no tap and only the
-// recording runs. Every path - tap, analyser and the recorded WAV - reads
-// through the same fixed input gain (INPUT_GAIN), so all of them hear one
-// signal.
+// recording runs. The tap and the analyser read through a fixed
+// INPUT_GAIN: their samples are floats, so loud speech exceeds 1.0 unclipped.
+// The recording is taken from the raw mic and levelled in stop() instead,
+// because the recorder and the 16-bit WAV would clip it (see level.ts).
 //
 // `options.deviceId` pins the recording to one microphone (exact match). When
 // that device is gone or unavailable the call falls back to the system default
@@ -65,10 +52,6 @@ export async function record(options?: {
   } else {
     stream = await navigator.mediaDevices.getUserMedia({ audio: { ...base } });
   }
-  // The audio graph comes first, and the recorder rides its output (issue
-  // #16): the tap and the recorder are SEPARATE streams, so one gain node
-  // ahead of both is what makes the final WAV carry the gain - the raw mic
-  // stream must never reach the MediaRecorder directly.
   const meter = new AudioContext();
   const analyser = meter.createAnalyser();
   const source = meter.createMediaStreamSource(stream);
@@ -77,9 +60,7 @@ export async function record(options?: {
   source.connect(gain);
   gain.connect(analyser);
   const samples = new Float32Array(analyser.fftSize);
-  const dest = meter.createMediaStreamDestination();
-  gain.connect(dest);
-  const recorder = new MediaRecorder(dest.stream);
+  const recorder = new MediaRecorder(stream);
   const chunks: Blob[] = [];
   recorder.ondataavailable = (event) => chunks.push(event.data);
   recorder.start();
@@ -131,7 +112,7 @@ export async function record(options?: {
       const context = new AudioContext({ sampleRate: SAMPLE_RATE });
       try {
         const audio = await context.decodeAudioData(encoded);
-        return encodeWav(audio.getChannelData(0));
+        return encodeWav(levelSpeech(audio.getChannelData(0)));
       } catch {
         return encodeWav(new Float32Array(0));
       } finally {
