@@ -15,6 +15,7 @@ import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { hintArgs } from "./hints.ts";
 import { assertWav, HEADER_BYTES } from "./wav.ts";
 
 // The window sandbox evaluates this bundle without the `process` global (node: modules are
@@ -492,6 +493,8 @@ export function parakeetThreads(): number {
 export interface EngineArgs extends ModelBundle {
   threads: number;
   wav: string;
+  // The word-hint flags from hintArgs (see hints.ts).
+  hints?: string[];
 }
 
 export function buildEngineArgs(input: EngineArgs): string[] {
@@ -503,6 +506,7 @@ export function buildEngineArgs(input: EngineArgs): string[] {
     `--joiner=${input.joiner}`,
     "--model-type=nemo_transducer",
     `--num-threads=${input.threads}`,
+    ...(input.hints ?? []),
     input.wav,
   ];
 }
@@ -618,7 +622,12 @@ export async function transcribe(
     if (!hasDecodableSamples(wav)) return "";
     fs.writeFileSync(file, wav);
     // The bundle spreads into the engine args here, the one spread site.
-    const args = buildEngineArgs({ ...input.model, threads: input.threads, wav: file });
+    const args = buildEngineArgs({
+      ...input.model,
+      threads: input.threads,
+      wav: file,
+      hints: hintArgs(dir, input.model.tokens),
+    });
     const { code, stdout, stderr } = await run(
       input.binary,
       args,

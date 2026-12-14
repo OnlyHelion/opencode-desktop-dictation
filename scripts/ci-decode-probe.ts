@@ -13,8 +13,10 @@
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
+import { hintArgs } from "../src/hints.ts";
 import {
   buildEngineArgs,
   downloadModel,
@@ -87,7 +89,12 @@ if (!hasDecodableSamples(wav)) fail(`fixture is too short to decode: ${FIXTURE}`
 // The production argument builder, fed the discovered bundle and the
 // profile-derived thread count; the fixture path is the engine's input
 // (read-only - the engine never writes the WAV).
-const args = buildEngineArgs({ ...model, threads, wav: FIXTURE });
+const args = buildEngineArgs({
+  ...model,
+  threads,
+  wav: FIXTURE,
+  hints: hintArgs(fs.mkdtempSync(path.join(os.tmpdir(), "ci-decode-")), model.tokens),
+});
 const { code, stdout, stderr } = await spawnDecode(engine, args);
 if (code !== 0) fail(`decode failed (exit ${code}): ${engineFailureQuote(stderr, code)}`);
 

@@ -24,6 +24,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { hintArgs } from "./hints.ts";
 import {
   findEngine,
   findModelBundle,
@@ -163,7 +164,7 @@ interface Slot {
   port: number;
   ws: WebSocket;
   log: { push(text: string): void; tail(): string };
-  // Temp dir holding the server's --log-file, removed on kill.
+  // Temp dir holding the server's --log-file and hint files, removed on kill.
   logDir: string;
   dead: boolean;
   // The one utterance in flight. The window serializes ticks with its busy
@@ -259,7 +260,7 @@ function spawnServer(
   binary: string,
   model: ModelBundle,
   port: number,
-  logFile: string,
+  dir: string,
   threads: number,
 ) {
   const log = createLog();
@@ -274,7 +275,8 @@ function spawnServer(
       `--model-type=${MODEL_TYPE}`,
       `--num-threads=${threads}`,
       `--max-utterance-length=${MAX_UTTERANCE_SECONDS}`,
-      `--log-file=${logFile}`,
+      `--log-file=${path.join(dir, "ws-server.log")}`,
+      ...hintArgs(dir, model.tokens),
     ],
     { stdio: ["ignore", "pipe", "pipe"] },
   );
@@ -840,13 +842,7 @@ async function startNewSlot(): Promise<StartResult> {
   try {
     const port = await freePort();
     logDir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-desktop-dictation-"));
-    const spawned = spawnServer(
-      binary,
-      model,
-      port,
-      path.join(logDir, "ws-server.log"),
-      parakeetThreads(),
-    );
+    const spawned = spawnServer(binary, model, port, logDir, parakeetThreads());
     proc = spawned.proc;
     // Orphan guard from the first moment the process exists: if main dies
     // during the warm-up, the watchdog kills the half-warmed server too.
