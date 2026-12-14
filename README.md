@@ -80,8 +80,9 @@ Open **Settings → Dictation**.
 
 ## How offline recognition works
 
-- A spawned `sherpa-onnx-offline` process (`.exe` on Windows) runs the Parakeet model over the WAV. There is no model
-  picker and no language setting - the model covers 25 European languages and detects the language
+- A local `sherpa-onnx` server process loads the Parakeet model while you speak and transcribes the recording
+  when you stop; if it is unavailable, a one-shot `sherpa-onnx-offline` process does the job. There is no
+  model picker and no language setting - the model covers 25 European languages and detects the language
   from the audio.
 - Recordings stop at 5 minutes. The engine decodes audio reliably up to roughly 400 s (395 s decodes;
   405 s crashes), so the cap keeps every recording inside what the model handles. A full 5-minute
