@@ -35,7 +35,7 @@ import {
   transcribe,
   type ModelBundle,
 } from "./parakeet.ts";
-import { SOUND_LEVEL } from "./recorder.ts";
+import { SOUND_LEVEL } from "./level.ts";
 import { HEADER_BYTES, MAX_SECONDS, SAMPLE_RATE, trimTrailingSilence } from "./wav.ts";
 
 // The binary name comes from the platform profile (the .exe form on
@@ -90,7 +90,7 @@ const MODEL_TYPE = "nemo_transducer";
 // measured that trimTrailingSilence cuts a trailing word whose every sample
 // peaks at or below SOUND_LEVEL when the pad is only 300 ms, and 600 ms
 // recovers that marginal band. The threshold is SOUND_LEVEL, the same gate
-// the live ticks use (see recorder.ts).
+// the live ticks use (see level.ts).
 const SILENCE_PAD_MS = 600;
 
 // The live server binary, found the same way as the CLI engine (managed

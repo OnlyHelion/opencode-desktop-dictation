@@ -1,0 +1,7 @@
+{
+  "extends": "@opencode/plugin/gui-experimental/tsconfig.json",
+  "compilerOptions": {
+    "checkJs": true
+  },
+  "include": ["./**/*.js"]
+}
