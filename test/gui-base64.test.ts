@@ -80,3 +80,22 @@ test("decode rejects input outside the alphabet or with a bad length", () => {
   assert.throws(() => base64.decode("!!!!"));
   assert.throws(() => base64.decode("Zg"), "length 2 is not a valid base64 length");
 });
+
+test("decode rejects characters above ASCII", () => {
+  // The table covers ASCII only; a char code >= 128 has no entry. The old
+  // string-building decode read undefined here and silently stored zero -
+  // the contract ("rejects anything else") is enforced since the linear
+  // rebuild.
+  assert.throws(() => base64.decode("Zm9vé"));
+  assert.throws(() => base64.decode("Zm9v éw=="));
+});
+
+test("decode/encode survive five-minute-cap scale", () => {
+  // 9.6 MB of WAV rides as ~12.8 MB of base64 at the cap. The two-pass
+  // linear decode must hold together at that size (the string-building
+  // decode it replaced was quadratic in the host VM's string model).
+  const bytes = patternBytes(1_300_000);
+  const text = base64.encode(bytes);
+  assert.equal(text.length, Math.ceil(bytes.length / 3) * 4);
+  assert.deepEqual([...base64.decode(text)], [...bytes]);
+});

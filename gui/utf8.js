@@ -4,6 +4,9 @@
 // tokens file is UTF-8 that may carry non-ASCII tokens for the model's 25
 // European languages. Strict: lone surrogates and malformed sequences throw
 // instead of silently substituting - a corrupt vocab file reaches the engine.
+// Both directions are linear builds (array push + join): the host aborts any
+// synchronous stretch over 250 ms, and a per-character string += is
+// quadratic in its string model (the tracer bullet's first guard abort).
 // Pure module, seam-1 tested in test/gui-utf8.test.ts.
 
 /**
@@ -52,7 +55,7 @@ function encode(text) {
  * @returns {string}
  */
 function decode(bytes) {
-  let out = "";
+  const parts = [];
   let i = 0;
   while (i < bytes.length) {
     const lead = bytes[i];
@@ -85,13 +88,13 @@ function decode(bytes) {
     if (code > 0x10ffff) throw new Error("UTF-8 code point out of range");
     if (code >= 0xd800 && code <= 0xdfff) throw new Error("UTF-16 surrogate in input");
     if (code < 0x10000) {
-      out += String.fromCharCode(code);
+      parts.push(String.fromCharCode(code));
     } else {
       const pair = code - 0x10000;
-      out += String.fromCharCode(0xd800 + (pair >> 10), 0xdc00 + (pair & 0x3ff));
+      parts.push(String.fromCharCode(0xd800 + (pair >> 10), 0xdc00 + (pair & 0x3ff)));
     }
   }
-  return out;
+  return parts.join("");
 }
 
 module.exports = { encode, decode };

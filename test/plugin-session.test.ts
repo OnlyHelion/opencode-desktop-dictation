@@ -208,9 +208,13 @@ function fakeAppContext(process: FakeProcess, platform = "windows") {
   };
 }
 
-function runAppHalf(process: FakeProcess, platform = "windows"): AppHarness {
+function runAppHalf(
+  process: FakeProcess,
+  platform = "windows",
+  globals: Record<string, unknown> = {},
+): AppHarness {
   const { captured, library } = fakePluginLibrary();
-  loadHalf("app.js", { "@opencode/plugin": library });
+  loadHalf("app.js", { "@opencode/plugin": library }, globals);
   const { ctx, process: fake, getProvided } = fakeAppContext(process, platform);
   captured.app?.(ctx);
   const provided = getProvided();
@@ -356,6 +360,36 @@ test("garbage input is a readable failure, never a crash", async () => {
   assert.ok(result.message.length > 0);
 });
 
+test("the app half yields between chunks on a cap-scale buffer", async () => {
+  // The host aborts synchronous stretches over 250 ms ("The program ran
+  // longer than 250 ms without awaiting."). A 30 s recording decodes as
+  // ~1.3 MB of base64 and prepares four passes over 480 k samples - the
+  // transcribe path must yield between chunks, and the fake sandbox timer
+  // records every one.
+  let yields = 0;
+  const fakeSetTimeout = (cb: () => void) => {
+    yields++;
+    cb();
+    return 0;
+  };
+  const process = fakeProcess();
+  const harness = runAppHalf(process, "windows", { setTimeout: fakeSetTimeout });
+  const samples = Array.from({ length: 30 * 16000 }, () => 0.5);
+  const result = await harness.provided.value.transcribe(base64.encode(hostWav(samples)));
+  assert.deepEqual({ ...result }, { ok: true, text: "hello world" });
+  assert.equal(process.engineCalls().length, 1);
+  assert.ok(yields >= 2, `the transcribe path must yield between chunks (saw ${yields})`);
+  // The prepared WAV's stdin rides in full: ~1.28 MB of chunked base64.
+  const wavWrite = process.calls.find(
+    (call) => call.stdin !== undefined && call.args.join(" ").includes("rec-"),
+  );
+  assert.ok(wavWrite, "the recording write must have happened");
+  assert.ok(
+    (wavWrite.stdin?.length ?? 0) > 1_000_000,
+    `the writer's stdin must carry the full buffer (saw ${wavWrite.stdin?.length})`,
+  );
+});
+
 // ---------------------------------------------------------------------------
 // The window half: the dictation session lifecycle against a fake host.
 // ---------------------------------------------------------------------------
@@ -484,9 +518,14 @@ interface WindowHarness {
   setEngineApi: (api: unknown) => void;
 }
 
-function runWindowHalf(capture: FakeCapture, clock: FakeClock, engineApi: unknown): WindowHarness {
+function runWindowHalf(
+  capture: FakeCapture,
+  clock: FakeClock,
+  engineApi: unknown,
+  extraGlobals: Record<string, unknown> = {},
+): WindowHarness {
   const { captured, library } = fakePluginLibrary();
-  loadHalf("init.js", { "@opencode/plugin": library }, clock.globals);
+  loadHalf("init.js", { "@opencode/plugin": library }, { ...clock.globals, ...extraGlobals });
   const commands: RegisteredCommand[] = [];
   const pills: RegisteredPill[] = [];
   const composer: ComposerState = { active: true, insertText: [], setText: [], focus: 0 };
@@ -783,4 +822,35 @@ test("a throwing capture start toasts its message", async () => {
   assert.equal(harness.toast.errors.length, 1);
   assert.ok(harness.toast.errors[0][1]?.includes("mic denied"));
   assert.equal(harness.show(), null);
+});
+
+test("the window half encodes a cap-scale capture in chunks with yields", async () => {
+  // The stop path base64-encodes the whole capture before it crosses the
+  // Contracts boundary. At the 5-minute cap that is ~12.8 MB of base64, so
+  // the encode runs in chunks with an await between them (the host's 250 ms
+  // guard). Here: a large capture, a fake sandbox timer that counts every
+  // yield, and an engine api that captures the string it was handed.
+  const big = new Uint8Array(2 * 1024 * 1024); // 2 MB -> ~2.7 MB of base64
+  for (let i = 0; i < big.length; i++) big[i] = (i * 31 + 7) % 256;
+  const capture = fakeCapture(big);
+  let yields = 0;
+  const fakeSetTimeout = (cb: () => void) => {
+    yields++;
+    cb();
+    return 0;
+  };
+  let received = "";
+  const api = {
+    transcribe: async (wavB64: string) => {
+      received = wavB64;
+      return { ok: true as const, text: "x" };
+    },
+  };
+  const harness = runWindowHalf(capture, fakeClock(), api, { setTimeout: fakeSetTimeout });
+  await harness.command("record").run(); // start
+  await harness.command("record").run(); // stop -> chunked encode -> transcribe
+  await flush();
+  assert.ok(yields >= 2, `the encode must yield between chunks (saw ${yields})`);
+  assert.equal(received, base64.encode(big), "the chunked encode must equal the pure one");
+  assert.deepEqual(harness.composer.insertText, ["x"]);
 });
