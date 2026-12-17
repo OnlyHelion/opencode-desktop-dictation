@@ -1,0 +1,6 @@
+{
+  "name": "probe47-scripts",
+  "private": true,
+  "description": "Probe-scoped helpers for ticket #47. CommonJS on purpose: the Psychoscript plugin VM loads plain CommonJS .js, and the repo root is type:module. Keep this file.",
+  "type": "commonjs"
+}
