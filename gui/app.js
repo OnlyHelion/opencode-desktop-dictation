@@ -31,7 +31,6 @@
 // The host kills spawned processes and reaps captures automatically when this
 // half goes away; the temp recording is cleaned with the temp dir at app exit.
 const plugin = require("@opencode/plugin");
-const utf8 = require("./utf8.js");
 const chunked = require("./chunked.js");
 const trace = require("./trace.js");
 const engine = require("./engine.js");
