@@ -137,6 +137,41 @@ declined key.
   this window. When you close the window/quit at the end, the host should kill it
   (verify in the teardown check below).
 
+### P4c — ticket #48 round 5 (one command, one launch)
+
+Ticket #48's record-then-transcribe path now runs on a shared-Store handoff
+instead of the async Contracts hop, and its chunked passes must survive the
+host's 250 ms guard ("The program ran longer than 250 ms without awaiting.").
+P4c answers all four open questions in one sequence:
+
+1. Palette: `Probe47: P4c sequence (ticket #48 round 5: globals, guard,
+   handoff)` (slash: `/p4c`). It runs, in order:
+   - **(a) globals**: the window half's own `setTimeout`/`task.*`/`console`
+     facts, then the app half's — read through the sync contract hop. This
+     settles which yield rung the app half's chunked passes can use.
+   - **(d) Store handoff**: a small ping and then a ~1 MB payload through
+     `p4c-req`/`p4c-res` with `Changed` watchers on both sides — delivery
+     latency and checksum integrity. This is the transport the product runs
+     on; the megabyte case is its recording scale.
+   - **(b) guard semantics**: the app half runs a ~300 ms **busy** stretch
+     (no await), then a **macrotask-yield** loop, then a **microtask-yield**
+     loop (10 chunks of ~30 ms each). Between variants the window pings the
+     app half, so a kill localizes to the variant that caused it.
+   - **(c) contract liveness**: sync + async pings after the guard probes.
+2. Wait ~30 s (the guard variants bound at 6 s each), then read
+   `evidence.log`. The readings:
+   - busy dies + macro survives + micro survives → the guard is
+     per-stretch ("without awaiting" = one synchronous block).
+   - busy dies + macro survives + micro dies → cumulative: microtask awaits
+     do NOT reset it; macrotasks do. (The product's yield ladder already
+     prefers macrotasks; this confirms the microtask rung is only a last
+     resort.)
+   - busy survives → this pattern does not trigger the guard in this half.
+3. Optional, **last**: `Probe47: P4c window-side busy stretch (RUN LAST -
+   may end the session)` — the WINDOW half's own reading of the guard. If
+   the guard kills the window, the session ends; everything before it is
+   already flushed, and the missing `SURVIVED` line is the evidence.
+
 ### P6 — set-model-then-prompt (posts a REAL prompt)
 
 1. Open (or create) a **throwaway session** — the agent will answer it.

@@ -12,6 +12,14 @@
 //   base64 wrapper (awaited) and written with one awaited Process spawn;
 // - bounded memory: the pending buffer drops its oldest lines past a cap.
 //
+// Tracer death versus half death (the 2026-12-17 round could not tell them
+// apart - both end in silence): every health event (path resolution failed,
+// a writer attempt failed, tracing gave up) also goes to the sandbox
+// `console` global ("host console logging for plugin scripts", contract
+// 1.21 - it lands in the host's logs, a channel independent of this file).
+// A failed writer attempt additionally queues a `trace writer fail` line in
+// the buffer itself: if the writer recovers, the line reaches the file.
+//
 // Lines queue until the one path-resolution query answers (host facts line 1
 // is the asset root), so the build stamp is the first line of the file.
 //
@@ -22,9 +30,32 @@ const utf8 = require("./utf8.js");
 const chunked = require("./chunked.js");
 const { platformProfile } = require("./profile.js");
 
+// Duck-typed message: a failure from the host is a foreign-realm Error, and
+// `instanceof Error` would miss it.
+function errText(err) {
+  return err !== null && typeof err === "object" && typeof err.message === "string"
+    ? err.message
+    : String(err);
+}
+
+// The health channel: the sandbox `console` global (contract 1.21 declares it
+// for plugin scripts; it lands in the host's logs - a channel independent of
+// the trace file). A dead tracer still speaks through it, which is how tracer
+// death stays distinguishable from half death (both are silence in the file).
+// Never throws, never assumes console exists (P4c(a) verifies the app half).
+function consoleNote(text) {
+  try {
+    if (typeof console !== "undefined" && console !== null && typeof console.warn === "function") {
+      console.warn(`dictation trace: ${text}`);
+    }
+  } catch {
+    // Health notes never break the tracer.
+  }
+}
+
 // The build stamp: bump this constant with every instrumented build so the
 // trace file tells builds apart.
-const BUILD = "trace-v2";
+const BUILD = "trace-v3";
 const FILENAME = "opencode-dictation-trace.log";
 // Lines queued but not yet flushed; past this the oldest are dropped.
 const MAX_BUFFER = 2000;
@@ -67,9 +98,11 @@ function createTracer(deps) {
       if (assetRoot === "") throw new Error("no asset root");
       path = commands.tracePath(assetRoot, FILENAME);
       await flush();
-    } catch {
+    } catch (err) {
+      // No path means no file to note anything in: the console is the record.
       disabled = true;
       buffer = [];
+      consoleNote(`path fail error=${errText(err)}`);
     }
   }
 
@@ -100,17 +133,27 @@ function createTracer(deps) {
         const out = await deps.run({ program: spec.program, args: spec.args, stdin });
         if (!out.ok) {
           failures++;
+          const detail = out.error === undefined ? "unspecified" : out.error;
+          // The health point, twice over: a `trace writer fail` line in the
+          // buffer (it reaches the file if the writer recovers - the next
+          // flush carries it) and a console note (it survives a writer that
+          // never recovers). Together they separate tracer death from half
+          // death: console-only fails mean the half is alive.
+          buffer.push(`${timestamp()} trace writer fail attempt=${failures} error=${detail}\n`);
+          consoleNote(`writer fail attempt=${failures} error=${detail}`);
           if (failures >= MAX_FAILURES) {
             disabled = true;
             buffer = [];
+            consoleNote(`disabled after ${MAX_FAILURES} writer failures`);
           }
           break; // the next write retries while the failure budget lasts
         }
         failures = 0;
       }
-    } catch {
+    } catch (err) {
       disabled = true;
       buffer = [];
+      consoleNote(`writer throw error=${errText(err)}`);
     } finally {
       inFlight = false;
     }

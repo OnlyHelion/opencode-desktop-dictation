@@ -7,13 +7,13 @@
 // The session model (spec #45): record-then-transcribe. Nothing is written to
 // the composer during a session, so the baseline is never rewritten by
 // construction and cancelling leaves the composer untouched by construction.
-// The captured buffer crosses to the app half through Contracts as base64
-// (plain data), encoded in chunks with yields - a 5-minute recording is
-// ~12.8 MB of base64 and the host aborts synchronous stretches over 250 ms
-// (gui/chunked.js). The engine path, the asset discovery and the decode live
-// there. The full delivery tree (stop-on-empty, switch guard, clipboard
-// recovery) lands in #50 - the no-composer guard below is the minimal
-// never-lose-the-words backstop.
+// The captured buffer crosses to the app half through the shared Store
+// handoff as base64 (plain data), encoded in chunks with yields - a
+// 5-minute recording is ~12.8 MB of base64 and the host aborts synchronous
+// stretches over 250 ms (gui/chunked.js, gui/handoff.js). The engine path,
+// the asset discovery and the decode live there. The full delivery tree
+// (stop-on-empty, switch guard, clipboard recovery) lands in #50 - the
+// no-composer guard below is the minimal never-lose-the-words backstop.
 //
 // Key handling: the host has no raw key events, so Enter-stop and
 // Escape-cancel are editable command binds that DECLINE the key (return
@@ -24,15 +24,20 @@
 // stopped and cancelled only via the pill, consistent with the lowercase
 // forms never parsing. P1b (probe47) verifies the question.
 //
-// Boundary robustness (the 2026-12-17 round): the Contracts hop answered
-// once with a foreign object before the app half had finished, and a dead
-// app half left the transcript await pending forever. Both are bounded now:
-// the result is validated against the contract shape (a foreign answer is a
-// readable error plus a trace of what arrived - never a dereference crash),
-// and the hop races a settle deadline (the CLI timeout plus a margin), so a
-// silent app half toasts readably instead of hanging the pill.
+// Boundary robustness (the 2026-12-17 rounds): an async function's return
+// does NOT cross the Contracts hop (the promise settled to an empty object
+// in 4 ms while the app half kept working), so the transcript rides the
+// shared Store handoff instead (api.md §Store: one copy for both halves,
+// Set lands at once, Changed fires cross-half). Everything that made the
+// old hop survivable stays: every answer is validated against the result
+// shape (a foreign answer is a readable error plus a trace of what arrived -
+// never a dereference crash), the wait races a settle deadline (the CLI
+// timeout plus a margin), and start() pings the app half through the same
+// handoff before the microphone opens, so a dead app half fails fast
+// instead of recording into a dead end.
 const plugin = require("@opencode/plugin");
 const chunked = require("./chunked.js");
+const handoffWire = require("./handoff.js");
 const pill = require("./pill.js");
 const wav = require("./wav.js");
 const engine = require("./engine.js");
@@ -48,7 +53,13 @@ const METER_CELLS = 8;
 const ENGINE_UNAVAILABLE =
   "The Dictation engine is not available. Reload the plugin or restart Desktop, then try again.";
 
-// The settle deadline: the engine CLI's own timeout plus a margin. A hop
+// The alive probe: start() pings the app half through the handoff before the
+// microphone opens. A healthy handoff answers in milliseconds; a dead app
+// half must fail the START readably, not record into a dead end (the old
+// contract-handle check only proved the handle existed, not the half).
+const ALIVE_TIMEOUT_MS = 3_000;
+
+// The settle deadline: the engine CLI's own timeout plus a margin. A handoff
 // that stays silent past it is dead - the pill must never hang on a dead
 // app half (the 2026-12-17 round hung exactly there).
 const SETTLE_TIMEOUT_MS = engine.CLI_TIMEOUT_S * 1000 + 30_000;
@@ -56,7 +67,7 @@ const STALL_MESSAGE =
   `The Dictation app half did not answer within ${Math.round(SETTLE_TIMEOUT_MS / 1000)} s - ` +
   "it may have died. Reload the plugin or restart Desktop, then try again.";
 const FOREIGN_RESULT_MESSAGE =
-  "The Dictation app half answered with an unexpected result - the boundary hop may have answered before the app half finished. Try again; restart Desktop if it persists.";
+  "The Dictation app half answered with an unexpected result. Try again; restart Desktop if it persists.";
 // The deadline's rejection value: identified by identity in the catch (the
 // rejection is our own timer's - it never crosses a realm boundary).
 const stallSentinel = { stalled: true };
@@ -125,16 +136,15 @@ function setup(ctx) {
   const Composer = ctx.GetService("Composer");
   const Toast = ctx.GetService("Toast");
   const Contracts = ctx.GetService("Contracts");
+  const Store = ctx.GetService("Store");
   const System = ctx.GetService("System");
-
-  // The app half provides the transcription path process-wide; the window
-  // half follows it live (it survives window close and hot reload).
-  const engine = Contracts.Use(`${ctx.id}.transcribe`);
 
   // The diagnostic breadcrumbs (#48): the window half has no Process
   // service, so its points ride the app half's trace contract to the one log
   // file. Fire-and-forget and fully wrapped - a dead trace contract drops
-  // lines, never dictation.
+  // lines, never dictation. (The transcription path itself rides the Store
+  // handoff below - an async function's return does not cross the Contracts
+  // hop, the 2026-12-17 round's promise settled to an empty object in 4 ms.)
   const traceHandle = Contracts.Use(`${ctx.id}.trace`);
   function tracePoint(text) {
     try {
@@ -145,6 +155,54 @@ function setup(ctx) {
     } catch {
       // Tracing never breaks dictation.
     }
+  }
+
+  // The cross-half handoff (round 5): the shared Store Memory pair (gui/
+  // handoff.js owns the names). This half Sets a plain-data request on the
+  // req store; the app half watches Changed there, answers on the res store
+  // carrying the request's id, and this half's Changed connection resolves
+  // the local promise on the MATCHING id - another window's answer is
+  // ignored, so two windows can dictate at once. The wait races a deadline
+  // when the sandbox has a timer (a dead app half must not hang the pill).
+  const reqStore = Store.Memory(handoffWire.reqName(ctx.id), null);
+  const resStore = Store.Memory(handoffWire.resName(ctx.id), null);
+
+  /**
+   * One handoff: Sets the request, waits for the answer with this request's
+   * id. Resolves with the answer object; rejects with stallSentinel on the
+   * deadline. Foreign shapes and mismatched ids never settle it - they are
+   * ignored (the deadline is the backstop), and the caller validates the
+   * answer it gets.
+   * @param {"transcribe" | "alive"} kind
+   * @param {Record<string, unknown>} payload plain data (wavB64 for transcribe)
+   * @param {number} timeoutMs the settle deadline
+   */
+  function handoff(kind, payload, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      const id = System.RandomId();
+      let settled = false;
+      /** @type {number | null} */
+      let deadlineTimer = null;
+      const conn = resStore.Changed.Connect((answer) => {
+        if (settled) return;
+        if (answer === null || answer === undefined || typeof answer !== "object") return;
+        if (answer.id !== id) return;
+        settled = true;
+        conn.Disconnect();
+        if (deadlineTimer !== null) clearTimeout(deadlineTimer);
+        resolve(answer);
+      });
+      if (typeof setTimeout === "function") {
+        deadlineTimer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          conn.Disconnect();
+          reject(stallSentinel);
+        }, timeoutMs);
+      }
+      tracePoint(`window handoff request id=${id.slice(0, 8)} kind=${kind}`);
+      reqStore.Set({ id, kind, ...payload });
+    });
   }
 
   // Session state. The old gui.tsx kept the same shape in its setup closure.
@@ -210,20 +268,27 @@ function setup(ctx) {
     }, TICK_MS);
   }
 
-  function engineApi() {
-    const api = engine.Get();
-    if (api === null || api === undefined || typeof api.transcribe !== "function") return null;
-    return api;
-  }
-
   async function start() {
     if (phase !== "idle") return;
     tracePoint("window start begin");
-    // Fail fast on a dead engine rather than recording into a dead end.
-    if (engineApi() === null) {
-      tracePoint("window start end handle=false reason=engine-unavailable");
-      Toast.Error("Dictation error", ENGINE_UNAVAILABLE);
-      return;
+    // Fail fast on a dead app half: the handoff's alive probe (bounded),
+    // before the microphone even opens. Without a timer in the sandbox there
+    // is no bounded probe: proceed optimistically (the stop path's deadline
+    // is the backstop then, or nothing).
+    if (typeof setTimeout === "function") {
+      let alive = false;
+      try {
+        const answer = await handoff("alive", {}, ALIVE_TIMEOUT_MS);
+        alive = answer.alive === true;
+      } catch {
+        alive = false;
+      }
+      tracePoint(`window alive probe ok=${alive}`);
+      if (!alive) {
+        tracePoint("window start end handle=false reason=app-unavailable");
+        Toast.Error("Dictation error", ENGINE_UNAVAILABLE);
+        return;
+      }
     }
     let handle;
     try {
@@ -320,83 +385,61 @@ function setup(ctx) {
   // The tail of finish(): encode, cross the boundary, validate, deliver.
   // Split out so finish()'s safety net wraps it as one unit.
   async function finishAfterStop(bytes) {
-    const api = engineApi();
-    if (api === null) {
-      phase = "idle";
-      redraw();
-      tracePoint("window deliver begin");
-      tracePoint("window deliver end branch=error message=engine-unavailable");
-      Toast.Error("Dictation error", ENGINE_UNAVAILABLE);
-      return;
-    }
     let result;
     let stalled = false;
     try {
-      // The buffer crosses the Contracts boundary as base64: plain data,
-      // encoded in chunks with yields between (the host's 250 ms guard).
+      // The buffer crosses to the app half as base64 on the shared Store:
+      // plain data, encoded in chunks with yields between (the host's
+      // 250 ms guard).
       const encodeStats = {};
       const wavB64 = await chunked.encodeBase64(bytes, undefined, encodeStats);
       tracePoint(
         `window encode chunks=${encodeStats.chunks ?? 0} yields=${encodeStats.yields ?? 0} bytes=${bytes.length}`,
       );
-      tracePoint("window contract begin");
-      // The settle deadline: a hop that never answers (a dead app half) must
-      // not hang the pill. The timer is cleared when the hop settles either
-      // way - it cannot outlive the session.
-      if (typeof setTimeout === "function") {
-        /** @type {number | null} */
-        let deadlineTimer = null;
-        const deadline = new Promise((resolve, reject) => {
-          deadlineTimer = setTimeout(() => reject(stallSentinel), SETTLE_TIMEOUT_MS);
-        });
-        try {
-          result = await Promise.race([api.transcribe(wavB64), deadline]);
-        } finally {
-          if (deadlineTimer !== null) clearTimeout(deadlineTimer);
-        }
-      } else {
-        // No timer in this sandbox: no deadline is possible; the await stands
-        // alone (the app half's liveness is all we have).
-        result = await api.transcribe(wavB64);
-      }
+      tracePoint("window handoff begin");
+      // The handoff correlates by request id and races its own settle
+      // deadline: a dead app half rejects with the stall sentinel, never
+      // hangs the pill.
+      const answer = await handoff("transcribe", { wavB64 }, SETTLE_TIMEOUT_MS);
+      result = answer.result;
     } catch (err) {
       if (err === stallSentinel) {
         stalled = true;
         result = { ok: false, message: STALL_MESSAGE };
       } else {
-        // A throw across the boundary still carries a readable message.
+        // A throw from the store machinery still carries a readable message.
         result = { ok: false, message: errorMessage(err) };
       }
     }
-    if (stalled) tracePoint("window contract settle timeout");
+    if (stalled) tracePoint("window handoff settle timeout");
     phase = "idle";
     redraw();
     tracePoint("window deliver begin");
     const verdict = contractResult(result);
     if (verdict.kind === "none") {
-      tracePoint("window contract end ok=false message=engine-returned-no-result");
-      tracePoint("window deliver end branch=error message=engine-returned-no-result");
+      tracePoint("window handoff end ok=false message=handoff-returned-no-result");
+      tracePoint("window deliver end branch=error message=handoff-returned-no-result");
       Toast.Error("Dictation error", "The engine returned no result");
       return;
     }
     if (verdict.kind === "foreign") {
-      // The hop answered with something that is not the contract's result -
+      // The handoff answered with something that is not the result shape -
       // traced as what it was (the next round reads the shape), never
       // dereferenced. The 2026-12-17 round died here: the hop settled early
       // with a foreign object and result.text.length threw uncaught.
-      tracePoint(`window contract foreign ${verdict.described}`);
-      tracePoint("window contract end ok=false message=foreign-result");
+      tracePoint(`window handoff foreign ${verdict.described}`);
+      tracePoint("window handoff end ok=false message=foreign-result");
       tracePoint("window deliver end branch=error message=foreign-result");
       Toast.Error("Dictation error", FOREIGN_RESULT_MESSAGE);
       return;
     }
     if (verdict.kind === "error") {
-      tracePoint(`window contract end ok=false message=${verdict.message}`);
+      tracePoint(`window handoff end ok=false message=${verdict.message}`);
       tracePoint(`window deliver end branch=error message=${verdict.message}`);
       Toast.Error("Dictation error", verdict.message);
       return;
     }
-    tracePoint(`window contract end ok=true text=${verdict.text.length}`);
+    tracePoint(`window handoff end ok=true text=${verdict.text.length}`);
     if (!verdict.text) {
       // Nothing to transcribe: the trim found no sample above the sound gate,
       // or the recording was too short for the engine. The old no-speech toast.

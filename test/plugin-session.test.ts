@@ -3,6 +3,13 @@
 // observed through what the halves DO to their fake hosts: the commands and
 // pills they register, the services they call, the processes they spawn.
 //
+// Round 5's transport is the shared Store handoff (gui/handoff.js): the fake
+// Store keys Memory stores by name and fires Changed SYNCHRONOUSLY on Set -
+// the simplification the real host may not make (probe47's P4c(d) settles
+// the delivery timing). Both halves get the SAME fakeStore instance in the
+// wired tests: the handoff crosses halves in the test exactly like it will
+// cross them on the host.
+//
 // The halves load through testutil/load-half.ts (the host's evaluation
 // pattern: CommonJS in a vm context, injected require). The load-path pins
 // live in test/plugin-halves.test.ts.
@@ -54,7 +61,147 @@ function fakeSignal<T>() {
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 // ---------------------------------------------------------------------------
-// The app half: the Contracts-provided transcription path.
+// The shared Store fake (round 5's transport): Memory stores keyed by name,
+// Changed fires SYNCHRONOUSLY on Set. Both halves of a wired test get the
+// SAME instance - the host's promise is "Both halves and every window share
+// one copy" (api.md §Store).
+// ---------------------------------------------------------------------------
+
+const handoffGui = loadGuiModule<{ reqName(id: string): string; resName(id: string): string }>(
+  "handoff.js",
+);
+const PLUGIN_ID = "opencode-desktop-dictation";
+const REQ_NAME = handoffGui.reqName(PLUGIN_ID);
+const RES_NAME = handoffGui.resName(PLUGIN_ID);
+
+interface FakeStoreEntry {
+  value: unknown;
+  listeners: ((value: unknown) => void)[];
+}
+
+// One Store.Memory value as the halves see it: Get/Set/Version plus the
+// Changed signal (api.md §StoreValue: "Fires with the new value, also when
+// another window sets it").
+interface FakeStoreValue {
+  Get(): unknown;
+  Set(value: unknown): void;
+  Version(): number;
+  Changed: {
+    Connect(cb: (value: unknown) => void): { Connected: true; Disconnect(): void };
+  };
+}
+
+interface FakeStore {
+  service: { Memory: (name: string, initial: unknown) => FakeStoreValue };
+  entries: Map<string, FakeStoreEntry>;
+  inject: (name: string, value: unknown) => void;
+}
+
+function fakeStore(): FakeStore {
+  const entries = new Map<string, FakeStoreEntry>();
+  function entryFor(name: string, initial: unknown): FakeStoreEntry {
+    let entry = entries.get(name);
+    if (entry === undefined) {
+      entry = { value: initial, listeners: [] };
+      entries.set(name, entry);
+    }
+    return entry;
+  }
+  return {
+    entries,
+    service: {
+      Memory: (name: string, initial: unknown) => {
+        const entry = entryFor(name, initial);
+        return {
+          Get: () => entry.value,
+          Set: (value: unknown) => {
+            entry.value = value;
+            for (const cb of [...entry.listeners]) cb(value);
+          },
+          Version: () => 0,
+          Changed: {
+            Connect: (cb: (value: unknown) => void) => {
+              entry.listeners.push(cb);
+              return {
+                Connected: true,
+                Disconnect: () => {
+                  const i = entry.listeners.indexOf(cb);
+                  if (i >= 0) entry.listeners.splice(i, 1);
+                },
+              };
+            },
+          },
+        };
+      },
+    },
+    inject: (name: string, value: unknown) => {
+      const entry = entryFor(name, null);
+      entry.value = value;
+      for (const cb of [...entry.listeners]) cb(value);
+    },
+  };
+}
+
+// Drives one handoff from the test side: waits for the answer carrying id,
+// then Sets the request. Real timers (the test realm, not the sandbox).
+async function requestViaHandoff(
+  store: FakeStore,
+  id: string,
+  payload: Record<string, unknown>,
+  timeoutMs = 15_000,
+): Promise<Record<string, unknown>> {
+  const resValue = store.service.Memory(RES_NAME, null);
+  const reqValue = store.service.Memory(REQ_NAME, null);
+  return await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`handoff answer for ${id} timed out`));
+    }, timeoutMs);
+    const conn = resValue.Changed.Connect((value) => {
+      if (value !== null && typeof value === "object" && (value as { id?: string }).id === id) {
+        clearTimeout(timer);
+        conn.Disconnect();
+        resolve(value as Record<string, unknown>);
+      }
+    });
+    reqValue.Set({ id, ...payload });
+  });
+}
+
+async function requestTranscribe(store: FakeStore, wavB64: string, id = "req-1"): Promise<unknown> {
+  const answer = await requestViaHandoff(store, id, { kind: "transcribe", wavB64 });
+  return answer.result;
+}
+
+// The app-side stand-in for window-only tests: watches the req store and
+// answers the res store. The answer callback spreads { id: request.id, ... }
+// so the window's id correlation sees a well-formed answer.
+type Responder = (
+  request: { id: string; kind: string; wavB64?: string },
+  answer: (payload: Record<string, unknown>) => void,
+) => void;
+
+function wireResponder(store: FakeStore, responder: Responder): void {
+  const reqValue = store.service.Memory(REQ_NAME, null);
+  const resValue = store.service.Memory(RES_NAME, null);
+  reqValue.Changed.Connect((request) => {
+    if (request === null || typeof request !== "object") return;
+    const req = request as { id: string; kind: string; wavB64?: string };
+    responder(req, (payload) => resValue.Set({ id: req.id, ...payload }));
+  });
+}
+
+function defaultResponder(text = "hello world"): Responder {
+  return (request, answer) => {
+    if (request.kind === "alive") {
+      answer({ alive: true });
+      return;
+    }
+    answer({ result: { ok: true, text } });
+  };
+}
+
+// ---------------------------------------------------------------------------
+// The app half: the engine path behind the handoff.
 // ---------------------------------------------------------------------------
 
 interface SpawnCall {
@@ -162,23 +309,17 @@ function fakeProcess(
   };
 }
 
-interface TranscribeApi {
-  transcribe: (
-    wavB64: string,
-  ) => Promise<{ ok: true; text: string } | { ok: false; message: string }>;
-}
-
 interface AppHarness {
   ctx: Record<string, unknown>;
   process: FakeProcess;
+  store: FakeStore;
   provisions: { id: string; value: unknown }[];
-  provided: { id: string; value: TranscribeApi };
 }
 
-function fakeAppContext(process: FakeProcess, platform = "windows") {
+function fakeAppContext(process: FakeProcess, platform: string, store: FakeStore) {
   const provisions: { id: string; value: unknown }[] = [];
   const ctx = {
-    id: "opencode-desktop-dictation",
+    id: PLUGIN_ID,
     half: "app",
     contract: "1.21",
     options: {},
@@ -199,205 +340,82 @@ function fakeAppContext(process: FakeProcess, platform = "windows") {
       if (name === "System") {
         return { RandomId: () => "uuid-1", Now: () => 0 };
       }
+      if (name === "Store") return store.service;
       throw new Error(`unexpected service: ${name}`);
     },
   };
-  return {
-    ctx,
-    process,
-    provisions,
-    getProvided: () =>
-      provisions.find((p) => p.id === "opencode-desktop-dictation.transcribe") as
-        | { id: string; value: TranscribeApi }
-        | undefined,
-  };
+  return { ctx, provisions };
 }
 
 function runAppHalf(
   process: FakeProcess,
+  store: FakeStore,
   platform = "windows",
   globals: Record<string, unknown> = {},
 ): AppHarness {
   const { captured, library } = fakePluginLibrary();
   loadHalf("app.js", { "@opencode/plugin": library }, globals);
-  const { ctx, process: fake, provisions, getProvided } = fakeAppContext(process, platform);
+  const { ctx, provisions } = fakeAppContext(process, platform, store);
   captured.app?.(ctx);
-  const provided = getProvided();
-  assert.ok(provided, "the app half must Provide the contract");
-  return { ctx, process: fake, provisions, provided };
+  return { ctx, process, store, provisions };
 }
 
-test("the app half provides the transcription contract under the plugin id", () => {
-  const harness = runAppHalf(fakeProcess());
-  assert.equal(harness.provided.id, "opencode-desktop-dictation.transcribe");
-  assert.equal(typeof harness.provided.value.transcribe, "function");
-});
-
-test("a captured buffer decodes through the one-shot CLI against the legacy assets", async () => {
-  const process = fakeProcess();
-  const harness = runAppHalf(process);
-  const speech = Array.from({ length: 16000 }, () => 0.5); // 1 s at 0.5
-  const result = await harness.provided.value.transcribe(base64.encode(hostWav(speech)));
-  assert.deepEqual({ ...result }, { ok: true, text: "hello world" });
-
-  // One host-facts query, one tokens read, three file writes, one engine run.
-  assert.equal(process.engineCalls().length, 1);
-  const engine = process.engineCalls()[0];
-  assert.equal(engine.program, ENGINE);
-  assert.deepEqual(
-    [...engine.args],
-    [
-      "--print-args=false",
-      `--tokens=${MODELS}\\tokens.txt`,
-      `--encoder=${MODELS}\\encoder.int8.onnx`,
-      `--decoder=${MODELS}\\decoder.int8.onnx`,
-      `--joiner=${MODELS}\\joiner.int8.onnx`,
-      "--model-type=nemo_transducer",
-      "--num-threads=8",
-      "--decoding-method=modified_beam_search",
-      "--modeling-unit=bpe",
-      `--bpe-vocab=${TEMP_DIR}\\bpe.vocab`,
-      `--hotwords-file=${TEMP_DIR}\\hints.txt`,
-      "--hotwords-score=2.5",
-      `${TEMP_DIR}\\rec-uuid-1.wav`,
-    ],
-  );
-
-  // The WAV that reached the writer is the prepared one: canonical header,
-  // the whole second kept, and levelled (raw 0.5 would encode as 16383).
-  const wavWrites = process.calls.filter((call) => call.stdin !== undefined);
-  const recording = wavWrites.find(
-    (call) => call.program === WIN_POWERSHELL && call.args.join(" ").includes("rec-uuid-1.wav"),
-  );
-  assert.ok(recording, "the recording must be written through the profile writer");
-  const bytes = base64.decode(recording.stdin as string);
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const ascii = (offset: number) =>
-    String.fromCharCode(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
-  assert.equal(ascii(0), "RIFF");
-  assert.equal(ascii(8), "WAVE");
-  assert.equal(view.getUint32(40, true), 32000, "one second of samples kept");
-  const peak = Math.max(
-    ...Array.from({ length: 16000 }, (_, i) => Math.abs(view.getInt16(44 + i * 2, true))),
-  );
-  assert.ok(peak > 20000, `levelling must lift the 0.5 speech (peak ${peak})`);
-});
-
-test("the host facts, the tokens read and the hint files are cached per process", async () => {
-  const process = fakeProcess();
-  const harness = runAppHalf(process);
-  const speech = base64.encode(hostWav(Array.from({ length: 16000 }, () => 0.5)));
-  await harness.provided.value.transcribe(speech);
-  // The trace log's appends are not dictation spawns; the pin counts the
-  // engine path only (and the tracer's own path query rides at setup).
-  const dictationSpawns = (p: FakeProcess) =>
-    p.calls.filter((call) => !call.args.join(" ").includes("AppendAllText"));
-  const afterFirst = dictationSpawns(process).length;
-  await harness.provided.value.transcribe(speech);
-  // The second utterance spawns only the recording writer and the engine.
-  assert.equal(dictationSpawns(process).length - afterFirst, 2);
-  assert.equal(process.engineCalls().length, 2);
-});
-
-test("a silent recording is no-speech: empty text, no engine spawn", async () => {
-  const process = fakeProcess();
-  const harness = runAppHalf(process);
-  const result = await harness.provided.value.transcribe(
-    base64.encode(hostWav(Array.from({ length: 16000 }, () => 0))),
-  );
-  assert.deepEqual({ ...result }, { ok: true, text: "" });
-  assert.equal(process.engineCalls().length, 0, "the engine must not spawn for no-speech");
-});
-
-test("an engine that cannot start surfaces a readable missing-engine error", async () => {
-  const process = fakeProcess((call) => {
-    const fallback = defaultScript(call);
-    if (call.program.endsWith("sherpa-onnx-offline.exe")) {
-      return { ok: false, code: undefined, stdout: "", stderr: "", error: "program not found" };
-    }
-    return fallback;
-  });
-  const harness = runAppHalf(process);
-  const result = await harness.provided.value.transcribe(
-    base64.encode(hostWav(Array.from({ length: 16000 }, () => 0.5))),
-  );
-  assert.equal(result.ok, false);
-  assert.ok(result.message.includes("not found"), result.message);
-  assert.ok(result.message.includes("sherpa-onnx-offline.exe"), result.message);
-});
-
-test("an engine failure quotes its last readable stderr line", async () => {
-  const process = fakeProcess((call) => {
-    if (call.program.endsWith("sherpa-onnx-offline.exe")) {
-      return {
-        ok: false,
-        code: 1,
-        stdout: "",
-        stderr: "config dump\nStarted\n\u001b[1;31monnxruntime error: bad shape\u001b[m\n",
-      };
-    }
-    return defaultScript(call);
-  });
-  const harness = runAppHalf(process);
-  const result = await harness.provided.value.transcribe(
-    base64.encode(hostWav(Array.from({ length: 16000 }, () => 0.5))),
-  );
-  assert.equal(result.ok, false);
-  assert.equal(result.message, "onnxruntime error: bad shape");
-});
-
-test("a decode timeout is its own readable message", async () => {
-  const process = fakeProcess((call) => {
-    if (call.program.endsWith("sherpa-onnx-offline.exe")) {
-      return { ok: false, code: undefined, stdout: "", stderr: "", timedOut: true };
-    }
-    return defaultScript(call);
-  });
-  const harness = runAppHalf(process);
-  const result = await harness.provided.value.transcribe(
-    base64.encode(hostWav(Array.from({ length: 16000 }, () => 0.5))),
-  );
-  assert.equal(result.ok, false);
-  assert.equal(result.message, "Transcription timed out");
-});
-
-test("garbage input is a readable failure, never a crash", async () => {
-  const harness = runAppHalf(fakeProcess());
-  const result = await harness.provided.value.transcribe("not base64 !!");
-  assert.equal(result.ok, false);
-  assert.equal(typeof result.message, "string");
-  assert.ok(result.message.length > 0);
-});
-
-test("the app half yields between chunks on a cap-scale buffer", async () => {
-  // The host aborts synchronous stretches over 250 ms ("The program ran
-  // longer than 250 ms without awaiting."). A 30 s recording decodes as
-  // ~1.3 MB of base64 and prepares four passes over 480 k samples - the
-  // transcribe path must yield between chunks, and the fake sandbox timer
-  // records every one.
+// The fake sandbox timers: 0 ms yields resolve immediately (the counts live
+// in the chunked encode/prepare stats); deadline-scale timers (the alive
+// probe's 3 s and the settle deadline: the CLI timeout plus a margin) park
+// for the test to fire or let be - a fake that fires those too would time
+// out every session. clearTimeout removes the parked entry (the handoff
+// clears its deadline when it settles).
+function fakeTimers() {
   let yields = 0;
-  const fakeSetTimeout = (cb: () => void) => {
+  const deadlines: { cb: () => void; ms: number }[] = [];
+  const setTimeout = (cb: () => void, ms?: number) => {
+    if (typeof ms === "number" && ms >= 1000) {
+      deadlines.push({ cb, ms });
+      return deadlines.length;
+    }
     yields++;
     cb();
     return 0;
   };
-  const process = fakeProcess();
-  const harness = runAppHalf(process, "windows", { setTimeout: fakeSetTimeout });
-  const samples = Array.from({ length: 30 * 16000 }, () => 0.5);
-  const result = await harness.provided.value.transcribe(base64.encode(hostWav(samples)));
-  assert.deepEqual({ ...result }, { ok: true, text: "hello world" });
-  assert.equal(process.engineCalls().length, 1);
-  assert.ok(yields >= 2, `the transcribe path must yield between chunks (saw ${yields})`);
-  // The prepared WAV's stdin rides in full: ~1.28 MB of chunked base64.
-  const wavWrite = process.calls.find(
-    (call) => call.stdin !== undefined && call.args.join(" ").includes("rec-"),
-  );
-  assert.ok(wavWrite, "the recording write must have happened");
-  assert.ok(
-    (wavWrite.stdin?.length ?? 0) > 1_000_000,
-    `the writer's stdin must carry the full buffer (saw ${wavWrite.stdin?.length})`,
-  );
-});
+  const clearTimeout = (id: number) => {
+    const index = id - 1; // the setTimeout return is 1-based for deadlines
+    if (index >= 0 && index < deadlines.length) deadlines.splice(index, 1);
+  };
+  return {
+    globals: { setTimeout, clearTimeout },
+    yields: () => yields,
+    deadlines,
+  };
+}
+
+// The console recorder: the tracer's health channel (sandbox `console`).
+function fakeConsole(): { console: Record<string, unknown>; warns: string[] } {
+  const warns: string[] = [];
+  return {
+    console: { warn: (...args: unknown[]) => warns.push(args.map(String).join(" ")) },
+    warns,
+  };
+}
+
+const TRACE_LOG = "C:\\Users\\t\\AppData\\Local\\Temp\\opencode-dictation-trace.log";
+
+// Drain the fire-and-forget trace writes: each flush is promise-internal, so
+// a few macrotask rounds settle every pending append.
+async function settleTraces() {
+  for (let i = 0; i < 10; i++) await flush();
+}
+
+function traceLinesOf(process: FakeProcess): string[] {
+  const lines: string[] = [];
+  for (const call of process.calls) {
+    if (!call.args.join(" ").includes("AppendAllText") || call.stdin === undefined) continue;
+    for (const line of utf8.decode(base64.decode(call.stdin)).split("\n")) {
+      if (line !== "") lines.push(line);
+    }
+  }
+  return lines;
+}
 
 // ---------------------------------------------------------------------------
 // The window half: the dictation session lifecycle against a fake host.
@@ -520,30 +538,62 @@ interface WindowHarness {
   composer: ComposerState;
   toast: ToastState;
   copied: string[];
+  tracePoints: string[];
   contractsUsed: string[];
   command: (id: string) => RegisteredCommand;
   statusPill: RegisteredPill;
   show: () => unknown;
-  setEngineApi: (api: unknown) => void;
 }
 
-function runWindowHalf(
-  capture: FakeCapture,
-  clock: FakeClock,
-  engineApi: unknown,
-  extraGlobals: Record<string, unknown> = {},
-): WindowHarness {
+// The window handoff ids: distinct per harness (module-level counter), so a
+// test can tell two windows' answers apart. Tests that need to KNOW an id
+// pass `randomId` explicitly.
+let windowIdCounter = 0;
+function nextWindowId(): string {
+  windowIdCounter += 1;
+  return `uuid-${windowIdCounter}`;
+}
+
+interface WindowHarnessOptions {
+  capture: FakeCapture;
+  clock?: FakeClock;
+  store: FakeStore;
+  responder?: Responder;
+  globals?: Record<string, unknown>;
+  traceApi?: unknown;
+  randomId?: () => string;
+}
+
+function runWindowHalf(options: WindowHarnessOptions): WindowHarness {
+  const {
+    capture,
+    clock = fakeClock(),
+    store,
+    responder,
+    globals = {},
+    traceApi,
+    randomId = nextWindowId,
+  } = options;
   const { captured, library } = fakePluginLibrary();
-  loadHalf("init.js", { "@opencode/plugin": library }, { ...clock.globals, ...extraGlobals });
+  loadHalf("init.js", { "@opencode/plugin": library }, { ...clock.globals, ...globals });
   const commands: RegisteredCommand[] = [];
   const pills: RegisteredPill[] = [];
   const composer: ComposerState = { active: true, insertText: [], setText: [], focus: 0 };
   const toast: ToastState = { infos: [], errors: [] };
   const copied: string[] = [];
+  const tracePoints: string[] = [];
   const contractsUsed: string[] = [];
-  let api = engineApi;
+  // The default trace sink collects the window's points locally; a wired
+  // test passes the app half's tracer write instead (the points then ride
+  // into the trace file like they do on the host).
+  const defaultTraceApi = {
+    write: (text: string) => {
+      tracePoints.push(text);
+      return Promise.resolve();
+    },
+  };
   const ctx = {
-    id: "opencode-desktop-dictation",
+    id: PLUGIN_ID,
     half: "window",
     contract: "1.21",
     options: {},
@@ -576,17 +626,19 @@ function runWindowHalf(
               contractsUsed.push(id);
               return {
                 State: () => "active",
-                Get: () => api,
+                Get: () => traceApi ?? defaultTraceApi,
                 Generation: () => 1,
                 Changed: fakeSignal(),
               };
             },
           };
+        case "Store":
+          return store.service;
         case "System":
           return {
             Now: () => clock.now(),
             CopyText: (text: string) => copied.push(text),
-            RandomId: () => "uuid-1",
+            RandomId: randomId,
           };
         default:
           throw new Error(`unexpected service: ${name}`);
@@ -603,6 +655,7 @@ function runWindowHalf(
     Disposing: fakeSignal(),
   };
   captured.window?.(ctx);
+  if (responder !== undefined) wireResponder(store, responder);
   const command = (id: string) => {
     const found = commands.find((spec) => spec.id === id);
     assert.ok(found, `command ${id} must be registered`);
@@ -618,13 +671,11 @@ function runWindowHalf(
     composer,
     toast,
     copied,
+    tracePoints,
     contractsUsed,
     command,
     statusPill,
     show: () => statusPill.show?.({ sessionId: "s1", directory: "K:/" }) ?? null,
-    setEngineApi: (next: unknown) => {
-      api = next;
-    },
   };
 }
 
@@ -632,14 +683,249 @@ const SPEECH = new Uint8Array([1, 2, 3, 4]); // stand-in host capture bytes
 
 function recordingHarness(text = "hello world") {
   const capture = fakeCapture(SPEECH);
-  const clock = fakeClock();
-  const api: TranscribeApi = { transcribe: async () => ({ ok: true as const, text }) };
-  const harness = runWindowHalf(capture, clock, api);
-  return { harness, capture, clock, api };
+  const timers = fakeTimers();
+  const store = fakeStore();
+  const harness = runWindowHalf({
+    capture,
+    store,
+    responder: defaultResponder(text),
+    globals: timers.globals,
+  });
+  return { harness, capture, store, timers };
 }
 
+// ---------------------------------------------------------------------------
+// The app half: the engine path behind the handoff.
+// ---------------------------------------------------------------------------
+
+test("the app half wires the handoff at boot and Provides only the trace contract", () => {
+  const process = fakeProcess();
+  const store = fakeStore();
+  const harness = runAppHalf(process, store, "windows", fakeTimers().globals);
+  // The transcription contract is gone (round 5): an async function's return
+  // does not cross the Contracts hop. Only the trace contract remains.
+  assert.deepEqual(
+    harness.provisions.map((p) => p.id),
+    ["opencode-desktop-dictation.trace"],
+  );
+  // Both handoff stores exist under the shared names (gui/handoff.js).
+  assert.ok(store.entries.has(REQ_NAME), "the app half must create the req store");
+  assert.ok(store.entries.has(RES_NAME), "the app half must create the res store");
+});
+
+test("a captured buffer decodes through the one-shot CLI against the legacy assets", async () => {
+  const process = fakeProcess();
+  const store = fakeStore();
+  runAppHalf(process, store, "windows", fakeTimers().globals);
+  const speech = Array.from({ length: 16000 }, () => 0.5); // 1 s at 0.5
+  const result = await requestTranscribe(store, base64.encode(hostWav(speech)));
+  assert.deepEqual({ ...(result as object) }, { ok: true, text: "hello world" });
+
+  // One host-facts query, one tokens read, three file writes, one engine run
+  // (the hint build rides at boot now - its spawns precede the utterance).
+  assert.equal(process.engineCalls().length, 1);
+  const engine = process.engineCalls()[0];
+  assert.equal(engine.program, ENGINE);
+  assert.deepEqual(
+    [...engine.args],
+    [
+      "--print-args=false",
+      `--tokens=${MODELS}\\tokens.txt`,
+      `--encoder=${MODELS}\\encoder.int8.onnx`,
+      `--decoder=${MODELS}\\decoder.int8.onnx`,
+      `--joiner=${MODELS}\\joiner.int8.onnx`,
+      "--model-type=nemo_transducer",
+      "--num-threads=8",
+      "--decoding-method=modified_beam_search",
+      "--modeling-unit=bpe",
+      `--bpe-vocab=${TEMP_DIR}\\bpe.vocab`,
+      `--hotwords-file=${TEMP_DIR}\\hints.txt`,
+      "--hotwords-score=2.5",
+      `${TEMP_DIR}\\rec-uuid-1.wav`,
+    ],
+  );
+
+  // The WAV that reached the writer is the prepared one: canonical header,
+  // the whole second kept, and levelled (raw 0.5 would encode as 16383).
+  const wavWrites = process.calls.filter((call) => call.stdin !== undefined);
+  const recording = wavWrites.find(
+    (call) => call.program === WIN_POWERSHELL && call.args.join(" ").includes("rec-uuid-1.wav"),
+  );
+  assert.ok(recording, "the recording must be written through the profile writer");
+  const bytes = base64.decode(recording.stdin as string);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const ascii = (offset: number) =>
+    String.fromCharCode(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
+  assert.equal(ascii(0), "RIFF");
+  assert.equal(ascii(8), "WAVE");
+  assert.equal(view.getUint32(40, true), 32000, "one second of samples kept");
+  const peak = Math.max(
+    ...Array.from({ length: 16000 }, (_, i) => Math.abs(view.getInt16(44 + i * 2, true))),
+  );
+  assert.ok(peak > 20000, `levelling must lift the 0.5 speech (peak ${peak})`);
+});
+
+test("the host facts, the tokens read and the hint files are cached per process", async () => {
+  const process = fakeProcess();
+  const store = fakeStore();
+  runAppHalf(process, store, "windows", fakeTimers().globals);
+  const speech = base64.encode(hostWav(Array.from({ length: 16000 }, () => 0.5)));
+  await requestTranscribe(store, speech);
+  // The trace log's appends are not dictation spawns; the pin counts the
+  // engine path only (the boot build's spawns - facts, tokens, hint writes -
+  // all complete before the first utterance does, so they ride in
+  // afterFirst).
+  const dictationSpawns = (p: FakeProcess) =>
+    p.calls.filter((call) => !call.args.join(" ").includes("AppendAllText"));
+  const afterFirst = dictationSpawns(process).length;
+  await requestTranscribe(store, speech, "req-2");
+  // The second utterance spawns only the recording writer and the engine.
+  assert.equal(dictationSpawns(process).length - afterFirst, 2);
+  assert.equal(process.engineCalls().length, 2);
+});
+
+test("a silent recording is no-speech: empty text, no engine spawn", async () => {
+  const process = fakeProcess();
+  const store = fakeStore();
+  runAppHalf(process, store, "windows", fakeTimers().globals);
+  const result = await requestTranscribe(
+    store,
+    base64.encode(hostWav(Array.from({ length: 16000 }, () => 0))),
+  );
+  assert.deepEqual({ ...(result as object) }, { ok: true, text: "" });
+  assert.equal(process.engineCalls().length, 0, "the engine must not spawn for no-speech");
+});
+
+test("an engine that cannot start surfaces a readable missing-engine error", async () => {
+  const process = fakeProcess((call) => {
+    const fallback = defaultScript(call);
+    if (call.program.endsWith("sherpa-onnx-offline.exe")) {
+      return { ok: false, code: undefined, stdout: "", stderr: "", error: "program not found" };
+    }
+    return fallback;
+  });
+  const store = fakeStore();
+  runAppHalf(process, store, "windows", fakeTimers().globals);
+  const result = (await requestTranscribe(
+    store,
+    base64.encode(hostWav(Array.from({ length: 16000 }, () => 0.5))),
+  )) as { ok: boolean; message?: string };
+  assert.equal(result.ok, false);
+  assert.ok(result.message?.includes("not found"), result.message);
+  assert.ok(result.message?.includes("sherpa-onnx-offline.exe"), result.message);
+});
+
+test("an engine failure quotes its last readable stderr line", async () => {
+  const process = fakeProcess((call) => {
+    if (call.program.endsWith("sherpa-onnx-offline.exe")) {
+      return {
+        ok: false,
+        code: 1,
+        stdout: "",
+        stderr: "config dump\nStarted\n\u001b[1;31monnxruntime error: bad shape\u001b[m\n",
+      };
+    }
+    return defaultScript(call);
+  });
+  const store = fakeStore();
+  runAppHalf(process, store, "windows", fakeTimers().globals);
+  const result = (await requestTranscribe(
+    store,
+    base64.encode(hostWav(Array.from({ length: 16000 }, () => 0.5))),
+  )) as { ok: boolean; message?: string };
+  assert.equal(result.ok, false);
+  assert.equal(result.message, "onnxruntime error: bad shape");
+});
+
+test("a decode timeout is its own readable message", async () => {
+  const process = fakeProcess((call) => {
+    if (call.program.endsWith("sherpa-onnx-offline.exe")) {
+      return { ok: false, code: undefined, stdout: "", stderr: "", timedOut: true };
+    }
+    return defaultScript(call);
+  });
+  const store = fakeStore();
+  runAppHalf(process, store, "windows", fakeTimers().globals);
+  const result = (await requestTranscribe(
+    store,
+    base64.encode(hostWav(Array.from({ length: 16000 }, () => 0.5))),
+  )) as { ok: boolean; message?: string };
+  assert.equal(result.ok, false);
+  assert.equal(result.message, "Transcription timed out");
+});
+
+test("garbage input is a readable failure, never a crash", async () => {
+  const store = fakeStore();
+  runAppHalf(fakeProcess(), store, "windows", fakeTimers().globals);
+  const result = (await requestTranscribe(store, "not base64 !!")) as {
+    ok: boolean;
+    message?: string;
+  };
+  assert.equal(result.ok, false);
+  assert.equal(typeof result.message, "string");
+  assert.ok(typeof result.message === "string" && result.message.length > 0);
+});
+
+test("the app half yields between chunks on a cap-scale buffer", async () => {
+  // The host aborts synchronous stretches over 250 ms ("The program ran
+  // longer than 250 ms without awaiting."). A 30 s recording decodes as
+  // ~1.3 MB of base64 and prepares four passes over 480 k samples - the
+  // transcribe path must yield between chunks, and the fake sandbox timer
+  // records every one.
+  let yields = 0;
+  const fakeSetTimeout = (cb: () => void) => {
+    yields++;
+    cb();
+    return 0;
+  };
+  const process = fakeProcess();
+  const store = fakeStore();
+  runAppHalf(process, store, "windows", { setTimeout: fakeSetTimeout });
+  const samples = Array.from({ length: 30 * 16000 }, () => 0.5);
+  const result = await requestTranscribe(store, base64.encode(hostWav(samples)));
+  assert.deepEqual({ ...(result as object) }, { ok: true, text: "hello world" });
+  assert.equal(process.engineCalls().length, 1);
+  assert.ok(yields >= 2, `the transcribe path must yield between chunks (saw ${yields})`);
+  // The prepared WAV's stdin rides in full: ~1.28 MB of chunked base64.
+  const wavWrite = process.calls.find(
+    (call) => call.stdin !== undefined && call.args.join(" ").includes("rec-"),
+  );
+  assert.ok(wavWrite, "the recording write must have happened");
+  assert.ok(
+    (wavWrite.stdin?.length ?? 0) > 1_000_000,
+    `the writer's stdin must carry the full buffer (saw ${wavWrite.stdin?.length})`,
+  );
+});
+
+test("the app half answers serially and each answer carries its request id", async () => {
+  // Correlation on the app side: two requests crossing the store before the
+  // drain starts are processed one at a time, and every answer carries the
+  // id of the request it answers (the windows filter by it).
+  const process = fakeProcess();
+  const store = fakeStore();
+  runAppHalf(process, store, "windows", fakeTimers().globals);
+  const speech = base64.encode(hostWav(Array.from({ length: 16000 }, () => 0.5)));
+  const p1 = requestViaHandoff(store, "corr-1", { kind: "transcribe", wavB64: speech });
+  const p2 = requestViaHandoff(store, "corr-2", { kind: "transcribe", wavB64: speech });
+  const [a1, a2] = await Promise.all([p1, p2]);
+  assert.deepEqual({ ...((a1.result ?? {}) as object) }, { ok: true, text: "hello world" });
+  assert.deepEqual({ ...((a2.result ?? {}) as object) }, { ok: true, text: "hello world" });
+  await settleTraces();
+  const lines = traceLinesOf(process);
+  const answering = lines.filter((line) => line.includes("app handoff answering"));
+  assert.equal(answering.length, 2, `both answers must be traced: ${lines.join(" | ")}`);
+  assert.ok(answering[0].includes("id=corr-1"), answering[0]);
+  assert.ok(answering[1].includes("id=corr-2"), answering[1]);
+  // Serial: the engine ran once per request, never concurrently.
+  assert.equal(process.engineCalls().length, 2);
+});
+
+// ---------------------------------------------------------------------------
+// The window half: the session lifecycle against the fake store side.
+// ---------------------------------------------------------------------------
+
 test("the window half registers the record, stop and cancel commands and the status pill", () => {
-  const { harness } = recordingHarness();
+  const { harness, store } = recordingHarness();
   assert.equal(harness.commands.length, 3);
   const record = harness.command("record");
   assert.equal(record.bind, "mod+d");
@@ -658,12 +944,12 @@ test("the window half registers the record, stop and cancel commands and the sta
   assert.equal(harness.pills.length, 1);
   assert.equal(harness.statusPill.id, "status");
   assert.equal(typeof harness.statusPill.run, "function");
-  // The transcription path and the diagnostic trace contract (the window
-  // half forwards its breadcrumbs through the app half).
-  assert.deepEqual(harness.contractsUsed, [
-    "opencode-desktop-dictation.transcribe",
-    "opencode-desktop-dictation.trace",
-  ]);
+  // The trace contract is the ONLY contract the window half Uses now (the
+  // transcription path rides the Store handoff), and both handoff stores
+  // exist under the shared names.
+  assert.deepEqual(harness.contractsUsed, ["opencode-desktop-dictation.trace"]);
+  assert.ok(store.entries.has(REQ_NAME), "the handoff req store must exist");
+  assert.ok(store.entries.has(RES_NAME), "the handoff res store must exist");
 });
 
 test("mod+d starts a 16 kHz mono capture and the pill shows Listening", async () => {
@@ -678,19 +964,31 @@ test("mod+d starts a 16 kHz mono capture and the pill shows Listening", async ()
   const view = harness.show() as { label: string } | null;
   assert.ok(view, "the pill shows while recording");
   assert.ok(view.label.startsWith("Listening 0:00"), view.label);
+  // The alive probe ran first (a dead app half must not get a recording).
+  assert.ok(
+    harness.tracePoints.some((t) => t.includes("window alive probe ok=true")),
+    harness.tracePoints.join(" | "),
+  );
 });
 
 test("mod+d again stops, transcribes, and inserts the transcript once at the caret", async () => {
-  const { harness, capture, api } = recordingHarness("dictation works");
-  const calls: string[] = [];
-  api.transcribe = async (wavB64: string) => {
-    calls.push(wavB64);
-    return { ok: true as const, text: "dictation works" };
+  const capture = fakeCapture(SPEECH);
+  const store = fakeStore();
+  const timers = fakeTimers();
+  let received = "";
+  const responder: Responder = (request, answer) => {
+    if (request.kind === "alive") {
+      answer({ alive: true });
+      return;
+    }
+    received = request.wavB64 ?? "";
+    answer({ result: { ok: true, text: "dictation works" } });
   };
+  const harness = runWindowHalf({ capture, store, responder, globals: timers.globals });
   await harness.command("record").run(); // start
   await harness.command("record").run(); // stop
   assert.equal(capture.stopCount(), 1);
-  assert.deepEqual(calls, [base64.encode(SPEECH)], "the captured buffer crosses as base64");
+  assert.equal(received, base64.encode(SPEECH), "the captured buffer crosses as base64");
   assert.deepEqual(harness.composer.insertText, ["dictation works"]);
   assert.deepEqual(harness.composer.setText, [], "the baseline is never rewritten");
   assert.equal(harness.composer.focus, 1, "focus returns to the composer");
@@ -724,44 +1022,74 @@ test("the pill click stops the recording (the pointer path)", async () => {
 });
 
 test("Enter is held during the final pass: it neither sends nor re-stops", async () => {
-  const { harness, capture } = recordingHarness();
-  let release: ((value: { ok: true; text: string }) => void) | undefined;
-  harness.setEngineApi({
-    transcribe: () =>
-      new Promise<{ ok: true; text: string }>((resolve) => {
-        release = resolve;
-      }),
-  });
+  const capture = fakeCapture(SPEECH);
+  const store = fakeStore();
+  const timers = fakeTimers();
+  let release: ((payload: Record<string, unknown>) => void) | undefined;
+  const responder: Responder = (request, answer) => {
+    if (request.kind === "alive") {
+      answer({ alive: true });
+      return;
+    }
+    release = answer; // held: the test releases it
+  };
+  const harness = runWindowHalf({ capture, store, responder, globals: timers.globals });
   await harness.command("record").run(); // start
-  const stopping = harness.command("record").run(); // stop -> transcribing, pending
+  const stopping = harness.command("record").run(); // stop -> handoff pending
   // finish() suspends at StopAsync first; let the microtasks run so the
-  // transcribe call (and the release assignment above) has happened.
+  // request reached the responder (and the release above is assigned).
   await flush();
   // While decoding: Enter is swallowed (the send must not beat the transcript)
   // and Escape belongs to the host again; the capture is not re-stopped.
   assert.notEqual(harness.command("stop").run(), false);
   assert.equal(harness.command("cancel").run(), false);
   assert.equal(capture.stopCount(), 1);
-  release?.({ ok: true, text: "late" });
+  release?.({ result: { ok: true, text: "late" } });
   await stopping;
   await flush();
   assert.deepEqual(harness.composer.insertText, ["late"]);
 });
 
-test("a missing engine is a readable toast, and no capture starts", async () => {
+test("a dead app half fails the start readably, and no capture starts", async () => {
+  // The alive probe (round 5): start() pings the app half through the
+  // handoff before the microphone opens. A responder that never answers +
+  // the fired 3 s deadline = the readable toast, no recording.
   const capture = fakeCapture(SPEECH);
-  const harness = runWindowHalf(capture, fakeClock(), null);
-  await harness.command("record").run();
-  assert.equal(capture.startCalls.length, 0, "no capture with no engine");
+  const timers = fakeTimers();
+  const store = fakeStore();
+  const harness = runWindowHalf({ capture, store, responder: () => {}, globals: timers.globals });
+  const starting = harness.command("record").run();
+  await flush();
+  assert.equal(timers.deadlines.length, 1, "the alive probe's deadline must be armed");
+  assert.equal(timers.deadlines[0].ms, 3_000, "the probe deadline is 3 s");
+  timers.deadlines[0].cb(); // the deadline fires
+  await starting;
+  assert.equal(capture.startCalls.length, 0, "no capture with a dead app half");
   assert.equal(harness.toast.errors.length, 1);
   assert.equal(harness.toast.errors[0][0], "Dictation error");
-  assert.ok((harness.toast.errors[0][1] ?? "").length > 0);
+  assert.ok((harness.toast.errors[0][1] ?? "").includes("not available"));
+  assert.ok(
+    harness.tracePoints.some((t) =>
+      t.includes("window start end handle=false reason=app-unavailable"),
+    ),
+    harness.tracePoints.join(" | "),
+  );
 });
 
 test("an engine failure toasts its message and leaves the composer alone", async () => {
-  const { harness } = recordingHarness();
-  harness.setEngineApi({
-    transcribe: async () => ({ ok: false as const, message: "engine exploded" }),
+  const store = fakeStore();
+  const responder: Responder = (request, answer) => {
+    if (request.kind === "alive") {
+      answer({ alive: true });
+      return;
+    }
+    answer({ result: { ok: false, message: "engine exploded" } });
+  };
+  const harness = runWindowHalf({
+    capture: fakeCapture(SPEECH),
+    store,
+    responder,
+    globals: fakeTimers().globals,
   });
   await harness.command("record").run();
   await harness.command("record").run();
@@ -820,8 +1148,11 @@ test("the pill tracks elapsed time, the level meter and the heard state", async 
 test("an unavailable microphone is a readable toast, not a crash", async () => {
   const capture = fakeCapture(SPEECH);
   capture.result = null;
-  const harness = runWindowHalf(capture, fakeClock(), {
-    transcribe: async () => ({ ok: true as const, text: "x" }),
+  const harness = runWindowHalf({
+    capture,
+    store: fakeStore(),
+    responder: defaultResponder("x"),
+    globals: fakeTimers().globals,
   });
   await harness.command("record").run();
   assert.equal(harness.toast.errors.length, 1);
@@ -832,8 +1163,11 @@ test("an unavailable microphone is a readable toast, not a crash", async () => {
 test("a throwing capture start toasts its message", async () => {
   const capture = fakeCapture(SPEECH);
   capture.throwOnStart = new Error("mic denied");
-  const harness = runWindowHalf(capture, fakeClock(), {
-    transcribe: async () => ({ ok: true as const, text: "x" }),
+  const harness = runWindowHalf({
+    capture,
+    store: fakeStore(),
+    responder: defaultResponder("x"),
+    globals: fakeTimers().globals,
   });
   await harness.command("record").run();
   assert.equal(harness.toast.errors.length, 1);
@@ -843,24 +1177,27 @@ test("a throwing capture start toasts its message", async () => {
 
 test("the window half encodes a cap-scale capture in chunks with yields", async () => {
   // The stop path base64-encodes the whole capture before it crosses the
-  // Contracts boundary. At the 5-minute cap that is ~12.8 MB of base64, so
-  // the encode runs in chunks with an await between them (the host's 250 ms
-  // guard). Here: a large capture, a fake sandbox timer that counts every
-  // yield, and an engine api that captures the string it was handed.
+  // handoff. At the 5-minute cap that is ~12.8 MB of base64, so the encode
+  // runs in chunks with an await between them (the host's 250 ms guard).
+  // Here: a large capture, a fake sandbox timer that counts every yield,
+  // and a responder that captures the string it was handed.
   const big = new Uint8Array(2 * 1024 * 1024); // 2 MB -> ~2.7 MB of base64
   for (let i = 0; i < big.length; i++) big[i] = (i * 31 + 7) % 256;
   const capture = fakeCapture(big);
   const timers = fakeTimers();
+  const store = fakeStore();
   let received = "";
-  const api = {
-    transcribe: async (wavB64: string) => {
-      received = wavB64;
-      return { ok: true as const, text: "x" };
-    },
+  const responder: Responder = (request, answer) => {
+    if (request.kind === "alive") {
+      answer({ alive: true });
+      return;
+    }
+    received = request.wavB64 ?? "";
+    answer({ result: { ok: true, text: "x" } });
   };
-  const harness = runWindowHalf(capture, fakeClock(), api, timers.globals);
+  const harness = runWindowHalf({ capture, store, responder, globals: timers.globals });
   await harness.command("record").run(); // start
-  await harness.command("record").run(); // stop -> chunked encode -> transcribe
+  await harness.command("record").run(); // stop -> chunked encode -> handoff
   await flush();
   assert.ok(timers.yields() >= 2, `the encode must yield between chunks (saw ${timers.yields()})`);
   assert.equal(received, base64.encode(big), "the chunked encode must equal the pure one");
@@ -875,16 +1212,19 @@ test("a 150 KB recording encodes in bounded chunks, not one pass", async () => {
   for (let i = 0; i < big.length; i++) big[i] = (i * 31 + 7) % 256;
   const capture = fakeCapture(big);
   const timers = fakeTimers();
+  const store = fakeStore();
   let received = "";
-  const api = {
-    transcribe: async (wavB64: string) => {
-      received = wavB64;
-      return { ok: true as const, text: "x" };
-    },
+  const responder: Responder = (request, answer) => {
+    if (request.kind === "alive") {
+      answer({ alive: true });
+      return;
+    }
+    received = request.wavB64 ?? "";
+    answer({ result: { ok: true, text: "x" } });
   };
-  const harness = runWindowHalf(capture, fakeClock(), api, timers.globals);
+  const harness = runWindowHalf({ capture, store, responder, globals: timers.globals });
   await harness.command("record").run(); // start
-  await harness.command("record").run(); // stop -> chunked encode -> transcribe
+  await harness.command("record").run(); // stop -> chunked encode -> handoff
   await flush();
   assert.equal(timers.yields(), 4, "the 150 KB encode must yield between its 5 chunks");
   assert.equal(received, base64.encode(big), "the chunked encode must equal the pure one");
@@ -892,58 +1232,11 @@ test("a 150 KB recording encodes in bounded chunks, not one pass", async () => {
 });
 
 // ---------------------------------------------------------------------------
-// The diagnostic breadcrumbs (#48): one append-only trace file, written
-// through the app half's Process writer; the window half's points ride the
-// trace contract. The fake writer captures every append's stdin and turns it
-// back into lines.
+// The wired session: the REAL app half answers the window half's handoff
+// through the shared store, and the window's trace points ride the trace
+// contract into the app's tracer (one file, like on the host).
 // ---------------------------------------------------------------------------
 
-const TRACE_LOG = "C:\\Users\\t\\AppData\\Local\\Temp\\opencode-dictation-trace.log";
-
-// Drain the fire-and-forget trace writes: each flush is promise-internal, so
-// a few macrotask rounds settle every pending append.
-async function settleTraces() {
-  for (let i = 0; i < 10; i++) await flush();
-}
-
-// The fake sandbox timers: 0 ms yields resolve immediately (the counts live
-// in the chunked encode/prepare stats); deadline-scale timers (the settle
-// deadline: the CLI timeout plus a margin) park for the test to fire or let
-// be - a fake that fires those too would time out every session.
-function fakeTimers() {
-  let yields = 0;
-  const deadlines: { cb: () => void; ms: number }[] = [];
-  const setTimeout = (cb: () => void, ms?: number) => {
-    if (typeof ms === "number" && ms >= 1000) {
-      deadlines.push({ cb, ms });
-      return deadlines.length;
-    }
-    yields++;
-    cb();
-    return 0;
-  };
-  return {
-    globals: { setTimeout, clearTimeout: () => {} },
-    yields: () => yields,
-    deadlines,
-  };
-}
-
-function traceLinesOf(process: FakeProcess): string[] {
-  const lines: string[] = [];
-  for (const call of process.calls) {
-    if (!call.args.join(" ").includes("AppendAllText") || call.stdin === undefined) continue;
-    for (const line of utf8.decode(base64.decode(call.stdin)).split("\n")) {
-      if (line !== "") lines.push(line);
-    }
-  }
-  return lines;
-}
-
-// A full wired session: the app half's transcribe AND trace provisions serve
-// the window half (the fake Contracts.Use answers every id with one object).
-// extraGlobals replaces the timer globals when a test needs to fire the
-// settle deadline by hand.
 function wiredSession(
   app: AppHarness,
   capture: FakeCapture,
@@ -952,30 +1245,31 @@ function wiredSession(
   const traceProvision = app.provisions.find((p) => p.id === "opencode-desktop-dictation.trace");
   assert.ok(traceProvision, "the app half must Provide the trace contract");
   const write = (traceProvision.value as { write: (text: string) => Promise<void> }).write;
-  const harness = runWindowHalf(
+  const harness = runWindowHalf({
     capture,
-    fakeClock(),
-    { transcribe: app.provided.value.transcribe, write },
-    { ...fakeTimers().globals, ...extraGlobals },
-  );
+    store: app.store,
+    globals: { ...fakeTimers().globals, ...extraGlobals },
+    traceApi: { write },
+  });
   return { harness, write };
 }
 
 test("a full session leaves disk breadcrumbs through the app half's writer", async () => {
   const process = fakeProcess();
-  const app = runAppHalf(process, "windows", fakeTimers().globals);
+  const store = fakeStore();
+  const app = runAppHalf(process, store, "windows", fakeTimers().globals);
   const capture = fakeCapture(hostWav(Array.from({ length: 16000 }, () => 0.5)));
   const { harness } = wiredSession(app, capture);
 
-  await harness.command("record").run(); // start
+  await harness.command("record").run(); // start (alive probe -> capture)
   capture.level.Fire(0.5); // the first Level fire
   harness.clock.tick(1000); // four meter ticks at TICK_MS 250
-  await harness.command("record").run(); // stop -> transcribe -> insert
+  await harness.command("record").run(); // stop -> handoff -> transcribe -> insert
   await settleTraces();
 
   assert.deepEqual(harness.composer.insertText, ["hello world"], "the session must complete");
   // The path comes from the profile + the host facts answer; every point of
-  // the requirement's list is in the file, in order.
+  // the requirement's list is in the file.
   const appends = process.calls.filter((call) => call.args.join(" ").includes("AppendAllText"));
   assert.ok(appends.length >= 1, "the trace must have been written");
   assert.ok(appends[0].args.join(" ").includes(TRACE_LOG), `the trace path must be ${TRACE_LOG}`);
@@ -985,29 +1279,9 @@ test("a full session leaves disk breadcrumbs through the app half's writer", asy
       lines.some((line) => line.includes(fragment)),
       `missing trace line: ${fragment}`,
     );
-  has("build trace-v2 platform=windows");
-  has("window start begin");
-  has("window start end handle=true");
-  has("window level first=0.5000");
-  has("window stop begin ticks=4");
-  has("window stop done bytes=32056");
-  has("window encode chunks=1 yields=0");
-  has("window contract begin");
-  has("window contract end ok=true text=11");
-  has("window deliver begin");
-  has("window deliver end branch=insert");
-  has("app transcribe begin input=42744");
-  has("app decode done samples=16000 peak=0.5000 rms=0.5000");
-  has("app level post-peak=0.9000 gain=1.8000-1.8000");
-  has("app trim kept=16000");
-  has("app prepare kind=utterance bytes=32044");
-  // The prepare->engine stretch, point by point: the 2026-12-17 round died
-  // in it, and these points localize the next death to a sub-step.
-  has("app asset query begin");
-  has("app asset query end ok=true lines=3");
-  has("app wav write begin bytes=32044");
-  has("app wav write end bytes=32044");
-  has("app threads end physical=8 logical=16 used=8");
+  has("build trace-v3 platform=windows");
+  // The boot hint build (round 5): it rides at setup, before any window.
+  has("app hints build begin source=boot");
   has("app hints read begin");
   has("app hints read end ok=true stdout=20");
   has("app hints b64 decode end bytes=15");
@@ -1018,38 +1292,69 @@ test("a full session leaves disk breadcrumbs through the app half's writer", asy
   has("app hints write end file=bpe.vocab bytes=16");
   has("app hints write end file=hints.txt bytes=325");
   has("app hints state=flags=5");
+  has("app asset query begin");
+  has("app asset query end ok=true lines=3");
+  // The session, point by point: start -> alive probe -> capture -> stop ->
+  // encode -> handoff -> app transcribe -> answer -> deliver.
+  has("window start begin");
+  has("window handoff request id=uuid-");
+  has("app handoff alive id=uuid-");
+  has("window alive probe ok=true");
+  has("window start end handle=true");
+  has("window level first=0.5000");
+  has("window stop begin ticks=4");
+  has("window stop done bytes=32056");
+  has("window encode chunks=1 yields=0");
+  has("window handoff begin");
+  has("app handoff request queued id=uuid-");
+  has("app transcribe begin input=42744");
+  has("app decode done samples=16000 peak=0.5000 rms=0.5000");
+  has("app level post-peak=0.9000 gain=1.8000-1.8000");
+  has("app trim kept=16000");
+  has("app prepare kind=utterance bytes=32044");
+  has("app wav write begin bytes=32044");
+  has("app wav write end bytes=32044");
+  has("app threads end physical=8 logical=16 used=8");
   has("app engine begin");
   has("app engine end code=0 stdout=24 stderr=0");
-  has("app contract end ok=true text=11");
+  has("app transcribe end ok=true text=11");
+  has("app handoff answering id=uuid-");
+  has("window handoff end ok=true text=11");
+  has("window deliver begin");
+  has("window deliver end branch=insert");
   // Order: the build stamp leads, the deliver point ends the session.
-  assert.ok(lines[0].includes("build trace-v2"), `first line must be the build stamp: ${lines[0]}`);
+  assert.ok(lines[0].includes("build trace-v3"), `first line must be the build stamp: ${lines[0]}`);
   assert.ok(
     lines[lines.length - 1].includes("window deliver end branch=insert"),
     `last line must close the session: ${lines[lines.length - 1]}`,
   );
 });
 
-test("a hop that never settles times out readably instead of hanging the pill", async () => {
+test("a handoff that never settles times out readably instead of hanging the pill", async () => {
   // The 2026-12-17 round: a dead app half left the transcript await pending
   // forever and the pill hung. The settle deadline (the CLI timeout plus a
   // margin) must fire: the phase resets, a readable toast names the stall,
   // the trace records it - and the deadline is a deadline-scale timer, not
   // an immediate yield.
-  const process = fakeProcess();
-  const app = runAppHalf(process, "windows", fakeTimers().globals);
-  const timers = fakeTimers();
   const capture = fakeCapture(hostWav(Array.from({ length: 16000 }, () => 0.5)));
-  const { harness, write } = wiredSession(app, capture, timers.globals);
-  harness.setEngineApi({ transcribe: () => new Promise(() => {}), write }); // never settles
-  await harness.command("record").run(); // start
-  const stopping = harness.command("record").run(); // stop -> race pending
+  const timers = fakeTimers();
+  const store = fakeStore();
+  const responder: Responder = (request, answer) => {
+    if (request.kind === "alive") {
+      answer({ alive: true });
+      return;
+    }
+    // transcribe: held forever - the test fires the deadline.
+  };
+  const harness = runWindowHalf({ capture, store, responder, globals: timers.globals });
+  await harness.command("record").run(); // start (the alive probe answers)
+  const stopping = harness.command("record").run(); // stop -> handoff pending
   await flush();
-  assert.equal(timers.deadlines.length, 1, "the settle deadline must be armed");
-  assert.equal(timers.deadlines[0].ms, 150_000, "the deadline is the CLI timeout plus a margin");
-  timers.deadlines[0].cb(); // the deadline fires
+  const settle = timers.deadlines.find((d) => d.ms === 150_000);
+  assert.ok(settle, "the settle deadline must be armed");
+  settle.cb(); // the deadline fires
   await stopping;
   await flush();
-  await settleTraces();
   assert.equal(harness.show(), null, "the pill must not hang on a dead app half");
   assert.equal(harness.toast.errors.length, 1);
   assert.ok(
@@ -1057,96 +1362,174 @@ test("a hop that never settles times out readably instead of hanging the pill", 
     `the toast must name the stall: ${harness.toast.errors[0][1]}`,
   );
   assert.deepEqual(harness.composer.insertText, []);
-  const lines = traceLinesOf(process);
   assert.ok(
-    lines.some((line) => line.includes("window contract settle timeout")),
-    "the settle timeout must leave a trace line",
+    harness.tracePoints.some((t) => t.includes("window handoff settle timeout")),
+    "the settle timeout must leave a trace point",
   );
 });
 
-test("a foreign hop answer is a readable error, never a crash", async () => {
+test("a foreign handoff answer is a readable error, never a crash", async () => {
   // The 2026-12-17 round: the hop settled early with a foreign object and
-  // finish() died on result.text.length (uncaught). The contract check must
+  // finish() died on result.text.length (uncaught). The result check must
   // turn ANY foreign answer into a readable toast plus a trace of the shape
   // that arrived - the next round reads that shape.
-  const process = fakeProcess();
-  const app = runAppHalf(process, "windows", fakeTimers().globals);
-  const capture = fakeCapture(hostWav(Array.from({ length: 16000 }, () => 0.5)));
-  const { harness, write } = wiredSession(app, capture);
-  harness.setEngineApi({ transcribe: async () => ({ ok: "maybe" }), write });
+  const store = fakeStore();
+  const responder: Responder = (request, answer) => {
+    if (request.kind === "alive") {
+      answer({ alive: true });
+      return;
+    }
+    answer({ result: { ok: "maybe" } }); // a foreign result shape
+  };
+  const harness = runWindowHalf({
+    capture: fakeCapture(SPEECH),
+    store,
+    responder,
+    globals: fakeTimers().globals,
+  });
   await harness.command("record").run(); // start
   await harness.command("record").run(); // stop -> the foreign answer
   await flush();
-  await settleTraces();
   assert.equal(harness.show(), null, "the session must end, never hang");
   assert.equal(harness.toast.errors.length, 1);
   assert.equal(harness.toast.errors[0][0], "Dictation error");
   assert.ok((harness.toast.errors[0][1] ?? "").includes("unexpected result"));
   assert.deepEqual(harness.composer.insertText, [], "nothing is delivered from a foreign answer");
-  const lines = traceLinesOf(process);
   assert.ok(
-    lines.some((line) => line.includes("window contract foreign object{ok}")),
-    `the foreign shape must be traced: ${lines.join(" | ")}`,
+    harness.tracePoints.some((t) => t.includes("window handoff foreign object{ok}")),
+    `the foreign shape must be traced: ${harness.tracePoints.join(" | ")}`,
   );
-  assert.ok(lines.some((line) => line.includes("window deliver end branch=error")));
+  assert.ok(harness.tracePoints.some((t) => t.includes("window deliver end branch=error")));
+});
+
+test("a handoff answer without a result is the no-result toast", async () => {
+  // The id matched but the payload is empty: the window must not dereference
+  // a missing result - it toasts readably and traces it.
+  const store = fakeStore();
+  const responder: Responder = (request, answer) => {
+    if (request.kind === "alive") {
+      answer({ alive: true });
+      return;
+    }
+    answer({}); // an id-matching answer with no result
+  };
+  const harness = runWindowHalf({
+    capture: fakeCapture(SPEECH),
+    store,
+    responder,
+    globals: fakeTimers().globals,
+  });
+  await harness.command("record").run();
+  await harness.command("record").run();
+  await flush();
+  assert.equal(harness.toast.errors.length, 1);
+  assert.ok((harness.toast.errors[0][1] ?? "").includes("no result"));
+  assert.ok(
+    harness.tracePoints.some((t) =>
+      t.includes("window handoff end ok=false message=handoff-returned-no-result"),
+    ),
+    harness.tracePoints.join(" | "),
+  );
+});
+
+test("two windows correlate their own answers (id filtering)", async () => {
+  // Two dictation sessions share one Store copy. The responder holds both
+  // answers so the test can deliver them OUT of order (B first): window A
+  // must ignore B's answer (id mismatch) and still get its own.
+  const store = fakeStore();
+  const held: Record<string, (payload: Record<string, unknown>) => void> = {};
+  const responder: Responder = (request, answer) => {
+    if (request.kind === "alive") {
+      answer({ alive: true });
+      return;
+    }
+    held[request.id] = answer;
+  };
+  wireResponder(store, responder);
+  const timers = fakeTimers();
+  const windowA = runWindowHalf({
+    capture: fakeCapture(SPEECH),
+    store,
+    randomId: () => "win-a",
+    globals: timers.globals,
+  });
+  const windowB = runWindowHalf({
+    capture: fakeCapture(SPEECH),
+    store,
+    randomId: () => "win-b",
+    globals: timers.globals,
+  });
+  await windowA.command("record").run();
+  await windowB.command("record").run();
+  const stoppingA = windowA.command("record").run();
+  const stoppingB = windowB.command("record").run();
+  await flush();
+  assert.ok(held["win-a"], "window A's request must have reached the responder");
+  assert.ok(held["win-b"], "window B's request must have reached the responder");
+  // B's answer first: A must ignore it (id mismatch) and keep waiting.
+  held["win-b"]({ result: { ok: true, text: "text-for-win-b" } });
+  await flush();
+  assert.deepEqual(windowA.composer.insertText, [], "A must not consume B's answer");
+  held["win-a"]({ result: { ok: true, text: "text-for-win-a" } });
+  await Promise.all([stoppingA, stoppingB]);
+  await flush();
+  assert.deepEqual(windowA.composer.insertText, ["text-for-win-a"]);
+  assert.deepEqual(windowB.composer.insertText, ["text-for-win-b"]);
 });
 
 test("the bind-fire trace answers the parse question in production", async () => {
   // Every firing of the stop/cancel binds is traced, declined or handled:
   // the next round's file says whether Enter/Escape fire at all - P1b's
   // question answered without the probe round.
-  const process = fakeProcess();
-  const app = runAppHalf(process, "windows", fakeTimers().globals);
-  const { harness } = wiredSession(
-    app,
-    fakeCapture(hostWav(Array.from({ length: 16000 }, () => 0.5))),
-  );
+  const { harness } = recordingHarness();
   assert.equal(harness.command("stop").run(), false, "declined while idle");
   assert.equal(harness.command("cancel").run(), false, "declined while idle");
-  await settleTraces();
-  const lines = traceLinesOf(process);
   assert.ok(
-    lines.some((line) => line.includes("window stop bind fired phase=idle")),
+    harness.tracePoints.some((t) => t.includes("window stop bind fired phase=idle")),
     "the decline must be traced",
   );
   assert.ok(
-    lines.some((line) => line.includes("window cancel bind fired phase=idle")),
+    harness.tracePoints.some((t) => t.includes("window cancel bind fired phase=idle")),
     "the decline must be traced",
   );
 });
 
 test("cancel leaves its breadcrumbs, and a throwing Cancel never strands it", async () => {
-  const process = fakeProcess();
-  const app = runAppHalf(process, "windows", fakeTimers().globals);
-  const capture = fakeCapture(hostWav(Array.from({ length: 16000 }, () => 0.5)));
-  const { harness } = wiredSession(app, capture);
+  const { harness, capture } = recordingHarness();
   await harness.command("record").run(); // start
   harness.command("cancel").run();
   await settleTraces();
   assert.ok(capture.isCancelled(), "the capture must be cancelled");
-  const lines = traceLinesOf(process);
-  assert.ok(lines.some((line) => line.includes("window cancel begin")));
-  assert.ok(lines.some((line) => line.includes("window cancel end")));
+  assert.ok(harness.tracePoints.some((t) => t.includes("window cancel begin")));
+  assert.ok(harness.tracePoints.some((t) => t.includes("window cancel end")));
   assert.equal(harness.show(), null);
 
   // A throwing Cancel: the phase resets anyway and the trace says so.
-  const process2 = fakeProcess();
-  const app2 = runAppHalf(process2, "windows", fakeTimers().globals);
-  const capture2 = fakeCapture(hostWav(Array.from({ length: 16000 }, () => 0.5)));
+  const capture2 = fakeCapture(SPEECH);
   capture2.handle.Cancel = () => {
     throw new Error("cancel exploded");
   };
-  const { harness: h2 } = wiredSession(app2, capture2);
-  await h2.command("record").run();
-  h2.command("cancel").run();
+  const harness2 = runWindowHalf({
+    capture: capture2,
+    store: fakeStore(),
+    responder: defaultResponder(),
+    globals: fakeTimers().globals,
+  });
+  await harness2.command("record").run();
+  harness2.command("cancel").run();
   await settleTraces();
-  assert.equal(h2.show(), null, "a throwing Cancel must not strand the session");
-  const lines2 = traceLinesOf(process2);
+  assert.equal(harness2.show(), null, "a throwing Cancel must not strand the session");
   assert.ok(
-    lines2.some((line) => line.includes("window cancel end error=cancel exploded")),
+    harness2.tracePoints.some((t) => t.includes("window cancel end error=cancel exploded")),
     "the throwing Cancel must be traced",
   );
 });
+
+// ---------------------------------------------------------------------------
+// The tracer's health (round 5): tracer death versus half death must be
+// distinguishable. The file alone cannot say it (both end in silence); the
+// console health channel + the buffered `trace writer fail` line can.
+// ---------------------------------------------------------------------------
 
 test("a failing or throwing trace writer never breaks the session", async () => {
   // A writer that answers ok:false: the failure budget disables tracing.
@@ -1156,7 +1539,12 @@ test("a failing or throwing trace writer never breaks the session", async () => 
     }
     return defaultScript(call);
   });
-  const app1 = runAppHalf(failing, "windows", fakeTimers().globals);
+  const consoleRec = fakeConsole();
+  const store = fakeStore();
+  const app1 = runAppHalf(failing, store, "windows", {
+    ...fakeTimers().globals,
+    console: consoleRec.console,
+  });
   const { harness: h1 } = wiredSession(
     app1,
     fakeCapture(hostWav(Array.from({ length: 16000 }, () => 0.5))),
@@ -1171,13 +1559,29 @@ test("a failing or throwing trace writer never breaks the session", async () => 
     failingAppends.length <= 3,
     `tracing must give up after the failure budget (saw ${failingAppends.length})`,
   );
+  // The health points: the console saw every failure (it never depends on
+  // the writer), and the giving-up note is there too.
+  assert.ok(
+    consoleRec.warns.some((w) => w.includes("writer fail attempt=1")),
+    consoleRec.warns.join(" | "),
+  );
+  assert.ok(consoleRec.warns.some((w) => w.includes("writer fail attempt=2")));
+  assert.ok(
+    consoleRec.warns.some((w) => w.includes("disabled after 3 writer failures")),
+    consoleRec.warns.join(" | "),
+  );
 
   // A writer that REJECTS: the same tolerance, one attempt then silence.
   const throwing = fakeProcess((call) => {
     if (call.args.join(" ").includes("AppendAllText")) throw new Error("spawn exploded");
     return defaultScript(call);
   });
-  const app2 = runAppHalf(throwing, "windows", fakeTimers().globals);
+  const consoleRec2 = fakeConsole();
+  const store2 = fakeStore();
+  const app2 = runAppHalf(throwing, store2, "windows", {
+    ...fakeTimers().globals,
+    console: consoleRec2.console,
+  });
   const { harness: h2 } = wiredSession(
     app2,
     fakeCapture(hostWav(Array.from({ length: 16000 }, () => 0.5))),
@@ -1187,9 +1591,52 @@ test("a failing or throwing trace writer never breaks the session", async () => 
   await settleTraces();
   assert.deepEqual(h2.composer.insertText, ["hello world"], "the session must complete");
   assert.equal(h2.toast.errors.length, 0);
+  assert.ok(
+    consoleRec2.warns.some((w) => w.includes("writer throw error=spawn exploded")),
+    consoleRec2.warns.join(" | "),
+  );
 });
 
-test("a trace path query that fails disables tracing silently", async () => {
+test("a recovered writer carries its health line into the file", async () => {
+  // First two appends fail, the rest succeed: the failure budget survives,
+  // and the buffered `trace writer fail` line reaches the file when the
+  // writer recovers (the line queued BEFORE the successful flush).
+  let appendCalls = 0;
+  const flaky = fakeProcess((call) => {
+    if (call.args.join(" ").includes("AppendAllText")) {
+      appendCalls++;
+      if (appendCalls <= 2) return { ok: false, code: 1, stdout: "", stderr: "denied" };
+    }
+    return defaultScript(call);
+  });
+  const consoleRec = fakeConsole();
+  const store = fakeStore();
+  const app = runAppHalf(flaky, store, "windows", {
+    ...fakeTimers().globals,
+    console: consoleRec.console,
+  });
+  const { harness } = wiredSession(
+    app,
+    fakeCapture(hostWav(Array.from({ length: 16000 }, () => 0.5))),
+  );
+  await harness.command("record").run();
+  await harness.command("record").run();
+  await settleTraces();
+  assert.deepEqual(harness.composer.insertText, ["hello world"], "the session must complete");
+  assert.ok(
+    consoleRec.warns.some((w) => w.includes("writer fail attempt=1")),
+    consoleRec.warns.join(" | "),
+  );
+  const lines = traceLinesOf(flaky);
+  // The first failed batch is lost with the writer (append-only, no requeue);
+  // the health line queued before the RECOVERED flush reaches the file.
+  assert.ok(
+    lines.some((l) => l.includes("trace writer fail attempt=2")),
+    `the recovered writer must carry the health line: ${lines.join(" | ")}`,
+  );
+});
+
+test("a trace path query that fails disables tracing with a console health note", async () => {
   // The tracer's boot query is the FIRST host-facts call; failing only that
   // one keeps the engine path (the second query) alive.
   let factsCalls = 0;
@@ -1201,7 +1648,12 @@ test("a trace path query that fails disables tracing silently", async () => {
     }
     return defaultScript(call);
   });
-  const app = runAppHalf(process, "windows", fakeTimers().globals);
+  const consoleRec = fakeConsole();
+  const store = fakeStore();
+  const app = runAppHalf(process, store, "windows", {
+    ...fakeTimers().globals,
+    console: consoleRec.console,
+  });
   const { harness } = wiredSession(
     app,
     fakeCapture(hostWav(Array.from({ length: 16000 }, () => 0.5))),
@@ -1215,5 +1667,10 @@ test("a trace path query that fails disables tracing silently", async () => {
     process.calls.filter((call) => call.args.join(" ").includes("AppendAllText")).length,
     0,
     "a disabled tracer must not spawn writers",
+  );
+  // The health note: the console is the record when the file never existed.
+  assert.ok(
+    consoleRec.warns.some((w) => w.includes("path fail")),
+    consoleRec.warns.join(" | "),
   );
 });

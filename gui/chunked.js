@@ -12,12 +12,33 @@
 // event loop between slices, so no single synchronous block approaches the
 // guard at any recording length.
 //
-// The yield is a timer macrotask (setTimeout 0), not a microtask: a
-// microtask-only await keeps the VM executing continuously and may not reset
-// a watchdog-style guard. The sandbox declares timers (the window half's
-// setInterval is proven on the real host); if a half ever lacks setTimeout
-// the fallback is a plain microtask await - still an await, the thing the
-// guard message counts.
+// The yield is a macrotask-class await, never a bare microtask: a
+// microtask-only await keeps the VM executing continuously and does not reset
+// a watchdog-style guard. The ladder (contract 1.21 declares all three in the
+// plugin sandbox's globals):
+//  1. `setTimeout(0)` - the timer macrotask, proven in production (the
+//     2026-12-17 round's window encode: 3 yields inside 42 ms wall). The
+//     window half's setInterval is proven too; the app half's availability is
+//     P4c(a)'s question.
+//  2. `task.wait()` - the sanctioned cooperative yield when no timer exists:
+//     "Cooperative scheduling on the host's frame clock. Waiting costs no
+//     CPU." (P4c(a) verifies the app half's `task`.)
+//  3. A plain microtask await - last resort, and knowingly weaker: it is
+//     still an await (the thing the guard message counts), so an
+//     await-reset guard is satisfied, but a continuous/cumulative guard is
+//     NOT reset by it, and no chunk size changes that - only a real yield
+//     does. Where this rung is the only one available, the chunks stay small
+//     enough that the await-reset reading holds with a wide margin (below),
+//     and P4c(b) settles which reading the guard actually is.
+//
+// The measured per-slice synchronous cost (node 26, this machine, real hint
+// assets, 200 iterations): the WORST slice of any stage is 5.4 ms
+// (levelRangeInto, 16384 samples); utf8 decode 2.6 ms, blockPeaksInto 2.3 ms,
+// encodePcmInto 2.1 ms, base64 scan/encode and utf8 encode ~2 ms, everything
+// else under 1 ms. A single slice would need a >45x-slower-than-node VM to
+// reach the 250 ms guard; the 32 KB rule keeps it that way at every recording
+// length. (The cap-scale whole-stage wall times: prepare 3.6 s, base64 decode
+// 0.5 s, base64 encode 0.15 s, the hint build ~10 ms - all of it sliced.)
 //
 // The 32 KB rule: no single chunk of any encode/decode/prepare pass carries
 // more than ~32 KB of data. The 2026-12-17 real-host round died inside the
@@ -58,14 +79,23 @@ const TEXT_CHUNK = 32768;
 const LINE_CHUNK = 1024;
 
 /**
- * Yields the VM back to the host event loop: a timer macrotask when the
- * sandbox has one, a microtask otherwise.
+ * Yields the VM back to the host event loop, ladder and all (see the header):
+ * setTimeout 0 when the sandbox has one, task.wait() when it has no timer but
+ * has the frame clock, a bare microtask await as the last resort.
  * @returns {Promise}
  */
 function hostYield() {
   return new Promise((resolve) => {
-    if (typeof setTimeout === "function") setTimeout(resolve, 0);
-    else resolve();
+    if (typeof setTimeout === "function") {
+      setTimeout(resolve, 0);
+    } else if (typeof task !== "undefined" && task !== null && typeof task.wait === "function") {
+      // wait() with no argument resolves on the next frame: the sanctioned
+      // "waiting costs no CPU" yield. The rejection path resolves too - a
+      // yield must never break the pipeline it is protecting.
+      task.wait().then(resolve, resolve);
+    } else {
+      resolve();
+    }
   });
 }
 
@@ -361,6 +391,20 @@ async function prepareAsync(hostWav, yieldToHost = hostYield, stats) {
   return { wav: out };
 }
 
+/**
+ * Whether the sandbox has a macrotask-class yield (the ladder's first two
+ * rungs): without one, every "yield" is a microtask, which a continuous
+ * guard does not reset. Callers that choose between boot-time and lazy work
+ * gate on this.
+ * @returns {boolean}
+ */
+function hasMacrotaskYield() {
+  return (
+    typeof setTimeout === "function" ||
+    (typeof task !== "undefined" && task !== null && typeof task.wait === "function")
+  );
+}
+
 module.exports = {
   BASE64_CHUNK,
   GROUP_CHUNK,
@@ -369,6 +413,7 @@ module.exports = {
   TEXT_CHUNK,
   LINE_CHUNK,
   hostYield,
+  hasMacrotaskYield,
   encodeBase64,
   decodeBase64,
   decodeUtf8,

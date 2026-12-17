@@ -25,6 +25,8 @@ interface Chunked {
   BASE64_CHUNK: number;
   UTF8_CHUNK: number;
   LINE_CHUNK: number;
+  hostYield(): Promise<void>;
+  hasMacrotaskYield(): boolean;
   encodeBase64(bytes: Uint8Array, yieldToHost?: () => Promise<void>): Promise<string>;
   decodeBase64(text: string, yieldToHost?: () => Promise<void>): Promise<Uint8Array>;
   decodeUtf8(bytes: Uint8Array, yieldToHost?: () => Promise<void>): Promise<string>;
@@ -302,4 +304,102 @@ test("the chunked vocab build matches the pure composition", async () => {
   const smallYields = countingYield();
   await chunked.bpeVocabAsync("a\nb\n", smallYields.yieldToHost);
   assert.equal(smallYields.count(), 0);
+});
+
+// ---------------------------------------------------------------------------
+// The yield ladder (gui/chunked.js's hostYield): setTimeout first (proven in
+// production), task.wait() second (the sanctioned frame-clock yield), a bare
+// microtask last. Each rung is loaded as its OWN chunked instance with the
+// sandbox globals it probes - the vm context is the faithful stand-in for
+// what the host declares.
+// ---------------------------------------------------------------------------
+
+test("hostYield takes the setTimeout rung when the sandbox has a timer", async () => {
+  let timerCalls = 0;
+  let taskCalls = 0;
+  const settled = loadGuiModule<{ hostYield(): Promise<void> }>("chunked.js", {
+    setTimeout: (cb: () => void, ms?: number) => {
+      assert.equal(ms, 0, "the timer rung must schedule setTimeout(0)");
+      timerCalls++;
+      cb();
+      return 0;
+    },
+    task: {
+      wait: () => {
+        taskCalls++;
+        return Promise.resolve();
+      },
+    },
+  });
+  await settled.hostYield();
+  assert.equal(timerCalls, 1, "the timer rung wins whenever it exists");
+  assert.equal(taskCalls, 0, "task.wait is the rung WITHOUT a timer, not a companion");
+});
+
+test("hostYield falls to task.wait when there is no timer but the frame clock", async () => {
+  let taskCalls = 0;
+  const settled = loadGuiModule<{ hostYield(): Promise<void> }>("chunked.js", {
+    task: {
+      wait: () => {
+        taskCalls++;
+        return Promise.resolve();
+      },
+    },
+  });
+  await settled.hostYield();
+  assert.equal(taskCalls, 1, "task.wait is the rung when no timer exists");
+});
+
+test("hostYield degrades to the microtask rung when the sandbox has neither", async () => {
+  // The context of the top-level chunked instance has no globals at all:
+  // the last-resort rung. The yield must resolve (never break the pipeline
+  // it protects) - the pipeline-level proof is the "no timers" test above.
+  await chunked.hostYield();
+});
+
+test("hasMacrotaskYield reports which rungs the sandbox declares", () => {
+  const withTimer = loadGuiModule<{ hasMacrotaskYield(): boolean }>("chunked.js", {
+    setTimeout: () => 0,
+  });
+  assert.equal(withTimer.hasMacrotaskYield(), true, "setTimeout is a macrotask rung");
+  const withTask = loadGuiModule<{ hasMacrotaskYield(): boolean }>("chunked.js", {
+    task: { wait: () => Promise.resolve() },
+  });
+  assert.equal(withTask.hasMacrotaskYield(), true, "task.wait is a macrotask rung");
+  // The bare instance (this vm context): neither - the microtask rung only.
+  assert.equal(chunked.hasMacrotaskYield(), false);
+});
+
+test("the worst per-slice synchronous cost stays far under the 250 ms guard", () => {
+  // Measured 2026-12-17 (node 26, this machine, real hint assets, 200
+  // iterations): the WORST slice of any stage is levelRangeInto over one
+  // 16384-sample chunk at 5.35 ms; utf8 decode 2.6 ms, blockPeaksInto
+  // 2.3 ms, encodePcmInto 2.1 ms, base64 scan/encode ~2 ms. A single slice
+  // would need a >45x-slower-than-node VM to reach the 250 ms guard.
+  // This pin is deliberately LOOSE (10x the measured worst): it cannot fail
+  // on a slower dev machine or a CI box, and it catches the pathological
+  // regression that would push a slice toward the guard.
+  const level = loadGuiModule<{
+    BLOCK: number;
+    levelRangeInto(
+      samples: Float32Array,
+      from: number,
+      to: number,
+      gains: Float64Array,
+      target: Float32Array,
+    ): void;
+  }>("level.js");
+  const count = 16384; // SAMPLE_CHUNK: the per-slice size of every per-sample pass
+  const samples = constant(count, 0.5);
+  const gains = new Float64Array(Math.ceil(count / level.BLOCK));
+  const target = new Float32Array(count);
+  // Warm up (JIT), then measure the slice the same way the pipeline drives it.
+  for (let i = 0; i < 50; i++) level.levelRangeInto(samples, 0, count, gains, target);
+  const started = performance.now();
+  for (let i = 0; i < 200; i++) level.levelRangeInto(samples, 0, count, gains, target);
+  const perSliceMs = (performance.now() - started) / 200;
+  assert.ok(
+    perSliceMs < 60,
+    `the worst per-slice cost regressed toward the guard (${perSliceMs.toFixed(2)} ms/slice)`,
+  );
 });
