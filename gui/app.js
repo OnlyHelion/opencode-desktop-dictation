@@ -19,9 +19,8 @@
 // The host kills spawned processes and reaps captures automatically when this
 // half goes away; the temp recording is cleaned with the temp dir at app exit.
 const plugin = require("@opencode/plugin");
-const base64 = require("./base64.js");
 const utf8 = require("./utf8.js");
-const preprocess = require("./preprocess.js");
+const chunked = require("./chunked.js");
 const engine = require("./engine.js");
 const hints = require("./hints.js");
 const { platformProfile } = require("./profile.js");
@@ -78,14 +77,16 @@ function setup(ctx) {
 
   /**
    * Writes bytes through the profile's writer: base64 on stdin (the writer
-   * decodes and creates the directory). Throws readably when it fails.
+   * decodes and creates the directory). The encode is chunked with yields -
+   * a 5-minute recording's stdin is ~12.8 MB of base64. Throws readably when
+   * it fails.
    */
   async function writeFile(p, file, bytes) {
     const spec = p.fileWriter(file);
     const out = await Process.RunAsync({
       program: spec.program,
       args: spec.args,
-      stdin: base64.encode(bytes),
+      stdin: await chunked.encodeBase64(bytes),
     });
     if (!out.ok) throw new Error(`Could not write ${file}: ${out.error ?? "the writer failed"}`);
   }
@@ -103,7 +104,10 @@ function setup(ctx) {
     try {
       const read = await Process.RunAsync(p.fileReader(p.modelFiles.tokens));
       if (read.ok) {
-        const tokens = utf8.decode(base64.decode(read.stdout));
+        // Chunked with yields: the tokens file reads as ~125 KB of base64 and
+        // the vocab build is the next synchronous stretch.
+        const tokens = utf8.decode(await chunked.decodeBase64(read.stdout));
+        await chunked.hostYield();
         const dir = App.TempDir();
         const vocab = p.join(dir, "bpe.vocab");
         const words = p.join(dir, "hints.txt");
@@ -125,7 +129,12 @@ function setup(ctx) {
    */
   async function transcribe(wavB64) {
     try {
-      const prepared = preprocess.prepareUtterance(base64.decode(wavB64));
+      // Both stretches are chunked with yields (gui/chunked.js): the decode
+      // is ~12.8 MB of base64 at the 5-minute cap, the preparation four
+      // passes over 4.8 M samples. No synchronous block approaches the
+      // host's 250 ms guard at any recording length.
+      const hostBytes = await chunked.decodeBase64(wavB64);
+      const prepared = await chunked.prepareAsync(hostBytes);
       // No speech: nothing to decode, no engine spawn (the window toasts).
       if (prepared === undefined) return { ok: true, text: "" };
       const { profile: p, physical, logical } = await engineContext();

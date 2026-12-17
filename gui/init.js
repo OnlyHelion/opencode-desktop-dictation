@@ -8,7 +8,9 @@
 // the composer during a session, so the baseline is never rewritten by
 // construction and cancelling leaves the composer untouched by construction.
 // The captured buffer crosses to the app half through Contracts as base64
-// (plain data); the engine path, the asset discovery and the decode live
+// (plain data), encoded in chunks with yields - a 5-minute recording is
+// ~12.8 MB of base64 and the host aborts synchronous stretches over 250 ms
+// (gui/chunked.js). The engine path, the asset discovery and the decode live
 // there. The full delivery tree (stop-on-empty, switch guard, clipboard
 // recovery) lands in #50 - the no-composer guard below is the minimal
 // never-lose-the-words backstop.
@@ -18,7 +20,7 @@
 // false) when no session is active - the composer keeps its keys. While the
 // final pass runs, Enter is held (the send must not beat the transcript).
 const plugin = require("@opencode/plugin");
-const base64 = require("./base64.js");
+const chunked = require("./chunked.js");
 const pill = require("./pill.js");
 const wav = require("./wav.js");
 const { SOUND_LEVEL } = require("./level.js");
@@ -193,8 +195,10 @@ function setup(ctx) {
     }
     let result;
     try {
-      // The buffer crosses the Contracts boundary as base64: plain data.
-      result = await api.transcribe(base64.encode(bytes));
+      // The buffer crosses the Contracts boundary as base64: plain data,
+      // encoded in chunks with yields between (the host's 250 ms guard).
+      const wavB64 = await chunked.encodeBase64(bytes);
+      result = await api.transcribe(wavB64);
     } catch (err) {
       // A throw across the boundary still carries a readable message.
       result = { ok: false, message: errorMessage(err) };

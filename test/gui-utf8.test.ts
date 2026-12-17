@@ -61,3 +61,13 @@ test("encode rejects a lone surrogate", () => {
   assert.throws(() => utf8.encode("\uD800"));
   assert.throws(() => utf8.encode("a\uDC00b"));
 });
+
+test("encode/decode survive tokens-file scale", () => {
+  // tokens.txt is ~94 KB of mostly-ASCII lines with non-ASCII pieces; the
+  // vocab build round-trips it through the codec on every first utterance.
+  // The linear build must hold at that size (the string-building decode it
+  // replaced was quadratic in the host VM's string model).
+  const lines = Array.from({ length: 30_000 }, (_, i) => `piece${i % 997}é▁${i}`);
+  const text = lines.join("\n");
+  assert.equal(utf8.decode(utf8.encode(text)), text);
+});

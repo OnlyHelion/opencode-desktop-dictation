@@ -29,7 +29,10 @@ export function loadHalf(
     require: (id: string) => {
       if (id in hostModules) return hostModules[id];
       if (id.startsWith(".")) {
-        return loadGuiModule<Record<string, unknown>>(path.posix.join(file, "..", id));
+        // Local modules share the half's sandbox globals (the host evaluates
+        // a half and everything it requires in one context), so the timer
+        // globals the caller injects reach gui/chunked.js's hostYield too.
+        return loadGuiModule<Record<string, unknown>>(path.posix.join(file, "..", id), globals);
       }
       throw new Error(`${file}: unexpected require("${id}")`);
     },

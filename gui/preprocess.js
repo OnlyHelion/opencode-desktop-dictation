@@ -11,6 +11,11 @@
 // the engine to decode. The window half turns that into the "No speech
 // detected" notice and no engine spawns.
 //
+// prepareUtterance is the reference composition; the production app half runs
+// the same stages chunked with yields between (gui/chunked.js prepareAsync -
+// the host aborts synchronous stretches over 250 ms, and a 5-minute recording
+// is 4.8 M samples per pass). test/gui-chunked.test.ts pins the two equal.
+//
 // Pure module, seam-1 tested in test/gui-preprocess.test.ts.
 
 const wav = require("./wav.js");
@@ -25,7 +30,8 @@ const MIN_DECODABLE_SAMPLES = 80;
 
 // 600 ms of pad past the last loud sample: measured that a 300 ms pad cuts a
 // trailing word whose every sample peaks at or below SOUND_LEVEL, and 600 ms
-// recovers that marginal band (the old live-server's SILENCE_PAD_MS).
+// recovers that marginal band (the old live-server's SILENCE_PAD_MS). Exported
+// so gui/chunked.js runs the same trim in chunks.
 const PAD_SAMPLES = Math.round((600 * wav.SAMPLE_RATE) / 1000);
 
 /**
@@ -45,4 +51,4 @@ function prepareUtterance(hostWav) {
   return { wav: wav.encodeWav(trimmed) };
 }
 
-module.exports = { MIN_DECODABLE_SAMPLES, prepareUtterance };
+module.exports = { MIN_DECODABLE_SAMPLES, PAD_SAMPLES, prepareUtterance };
