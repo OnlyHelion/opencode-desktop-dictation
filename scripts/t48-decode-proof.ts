@@ -71,7 +71,7 @@ const storeService = {
       Get: () => entry.value,
       Set: (value: unknown) => {
         entry.value = value;
-        for (const cb of [...entry.listeners]) cb(value);
+        for (const cb of Array.from(entry.listeners)) cb(value);
       },
       Version: () => 0,
       Changed: {
