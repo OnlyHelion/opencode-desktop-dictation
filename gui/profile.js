@@ -63,6 +63,7 @@ function platformProfile(inputs) {
     const engineBinary = "sherpa-onnx-offline";
     return {
       isDarwin,
+      join,
       legacyRoot,
       runtimeDir,
       modelsDir,
@@ -105,6 +106,7 @@ function platformProfile(inputs) {
   const engineBinary = "sherpa-onnx-offline.exe";
   return {
     isDarwin,
+    join,
     legacyRoot,
     runtimeDir,
     modelsDir,
