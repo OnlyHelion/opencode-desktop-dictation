@@ -1,0 +1,39 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+
+# The Dictation plugin: offline voice dictation for OpenCode Desktop 2.6+.
+# Contract 1.21 matches Desktop 2.6.x, which ships @opencode/plugin 2.6.x
+# (its published types are contract 1.21).
+id = "opencode-desktop-dictation"
+name = "Dictation"
+version = "0.9.0"
+contract = "1.21"
+description = "Offline voice dictation: record with the microphone, transcribe locally with Parakeet."
+
+# Desktop-only plugin, per the repo's platform gate.
+os = ["windows", "macos"]
+
+# Default-deny host: every privileged call must be declared here.
+# - microphone:  Audio.StartCaptureAsync records the utterance
+# - process:     the sherpa-onnx engine runs as spawned processes
+# - network:     release downloads and the local engine websocket
+# - server-write: the auto-send prompt through the server request API
+capabilities = ["microphone", "process", "network", "server-write"]
+
+# The window half registers the record command and the status pill; the app
+# half owns the engine lifecycle (tickets #48-#49).
+entry = "init.js"
+app = "app.js"
+
+# The stores the halves bind (Store.Value), by name. Every store is in memory
+# before setup runs, declared or not - this list documents them.
+# - settings: the user settings (auto-send toggle, input device) - #51
+# - intro:    the one-time "Dictation settings" pill flag - #51
+# - notice:   the one-time 0.9.0 "temporarily lost" notice flag - #50, #51
+[[stores]]
+name = "settings"
+
+[[stores]]
+name = "intro"
+
+[[stores]]
+name = "notice"
