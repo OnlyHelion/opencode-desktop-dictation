@@ -1091,6 +1091,30 @@ test("a foreign hop answer is a readable error, never a crash", async () => {
   assert.ok(lines.some((line) => line.includes("window deliver end branch=error")));
 });
 
+test("the bind-fire trace answers the parse question in production", async () => {
+  // Every firing of the stop/cancel binds is traced, declined or handled:
+  // the next round's file says whether Enter/Escape fire at all - P1b's
+  // question answered without the probe round.
+  const process = fakeProcess();
+  const app = runAppHalf(process, "windows", fakeTimers().globals);
+  const { harness } = wiredSession(
+    app,
+    fakeCapture(hostWav(Array.from({ length: 16000 }, () => 0.5))),
+  );
+  assert.equal(harness.command("stop").run(), false, "declined while idle");
+  assert.equal(harness.command("cancel").run(), false, "declined while idle");
+  await settleTraces();
+  const lines = traceLinesOf(process);
+  assert.ok(
+    lines.some((line) => line.includes("window stop bind fired phase=idle")),
+    "the decline must be traced",
+  );
+  assert.ok(
+    lines.some((line) => line.includes("window cancel bind fired phase=idle")),
+    "the decline must be traced",
+  );
+});
+
 test("cancel leaves its breadcrumbs, and a throwing Cancel never strands it", async () => {
   const process = fakeProcess();
   const app = runAppHalf(process, "windows", fakeTimers().globals);

@@ -482,6 +482,10 @@ function setup(ctx) {
     // The keybind fires while the composer has focus.
     editable: true,
     run: () => {
+      // That the bind FIRES at all is the open question (P1b verifies it):
+      // trace every firing, declined or handled, so the next round's file
+      // answers the parse question in production.
+      tracePoint(`window stop bind fired phase=${phase}`);
       if (phase === "recording") return finish();
       if (phase === "transcribing") return; // held: the send must not beat the transcript
       return false; // decline: Enter belongs to the composer
@@ -496,6 +500,9 @@ function setup(ctx) {
     bind: "Escape",
     editable: true,
     run: () => {
+      // Every firing is traced, declined or handled (the stop command's
+      // bind comment: P1b verifies the question in production).
+      tracePoint(`window cancel bind fired phase=${phase}`);
       if (phase === "recording") {
         cancel();
         return;
