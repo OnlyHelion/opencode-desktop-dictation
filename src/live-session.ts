@@ -5,7 +5,7 @@
 // cursor-following placement since #20, keep-filling at the user's cursor
 // after mid-dictation edits since #25).
 
-import { SOUND_LEVEL } from "./recorder.ts";
+import { SOUND_LEVEL } from "./level.ts";
 import { SAMPLE_RATE } from "./wav.ts";
 
 // How often the whole buffer is re-decoded while dictating (~2 s cadence, spec

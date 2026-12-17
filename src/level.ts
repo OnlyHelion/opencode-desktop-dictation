@@ -1,5 +1,12 @@
 import { SAMPLE_RATE } from "./wav.ts";
 
+// RMS above this counts as sound: the composer pill's heard indicator uses it
+// (silence with noise suppression stays well below). The live-draft gate and
+// the final-pass trim read the same threshold, so it lives here, next to the
+// level it gates. (It lived in the retired AudioWorklet recorder module until
+// the Psychoscript rewrite; the gui halves carry their own copy in gui/level.js.)
+export const SOUND_LEVEL = 0.01;
+
 // The most a quiet passage is raised. Parakeet drops trailing words at peaks
 // <= 0.010, inconsistently by context (issue #16); x8 lifts them above the
 // model's floor and above SOUND_LEVEL.
