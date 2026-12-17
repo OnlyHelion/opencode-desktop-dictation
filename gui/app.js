@@ -38,6 +38,20 @@ const hints = require("./hints.js");
 const handoff = require("./handoff.js");
 const { platformProfile } = require("./profile.js");
 
+// The hint build's work-time budget (round 7): every chunked pass the build
+// runs accumulates its synchronous slice work time into budget.spent and
+// throws chunked.budgetSentinel between slices when it exceeds the limit.
+// The awaited spawns and yields NEVER count - the guard counts "without
+// awaiting", and the node proof's trace showed why: the build's 365 ms of
+// wall was ~350 ms of spawn wall (tokens read 173 ms + vocab write 178 ms)
+// against ~10 ms of compute, so a WALL budget bails every healthy build.
+// The work-time budget bails only when the VM's own work is excessive -
+// degraded accuracy, working dictation, and a half that survives under any
+// guard reading. ~200 ms: the node-measured compute is ~10 ms, the budget
+// exists for the host's interpreted VM, where the same work costs orders of
+// magnitude more.
+const HINT_BUDGET_MS = 200;
+
 // Duck-typed message: a rejection from the host is a foreign-realm Error, and
 // `instanceof Error` would miss it.
 function duckMessage(err) {
@@ -78,8 +92,11 @@ function setup(ctx) {
   // { profile, physical, logical } once resolved; null until the first
   // utterance pays for the host-facts query.
   let resolved = null;
-  // undefined = not attempted yet; the array is the cached hint flags (set
-  // once a build succeeds - hints are an extra, never a failure).
+  // The hint flags' cache states: undefined = not attempted yet; the array
+  // is the cached flags (set once a build succeeds - hints are an extra,
+  // never a failure); null = the build bailed on its wall-clock budget and
+  // THIS process runs without hint flags (skipped, never retried, never
+  // cached as flags - an aborted build's accuracy is degraded, not dead).
   let hintFlagsCache;
   // The build in flight (or settled, pending its cache hand-off): the boot
   // build and the first utterance's share ONE attempt (ensureHints dedupes).
@@ -90,12 +107,27 @@ function setup(ctx) {
    * attempt: tokens.txt read as base64 (ASCII-safe stdout), ranked by
    * bpeVocab, both files written through the writer. Every stage is traced
    * and chunked: the 2026-12-17 round died in this stretch, and these points
-   * localize any future death to a sub-step. A successful build caches the
-   * flags for the process; ANY failure returns [] WITHOUT caching - the next
-   * utterance retries (the assets may have landed since: #52 owns the
-   * download flow).
+   * localize any future death to a sub-step (the progress breadcrumbs ride
+   * INSIDE the stages now). A successful build caches the flags for the
+   * process; ANY failure returns [] WITHOUT caching - the next utterance
+   * retries (the assets may have landed since: #52 owns the download flow) -
+   * EXCEPT a budget bail, which skips the flags for the whole process (the
+   * build would bail again on the same host).
    */
   async function buildHintFlags(p) {
+    // The work-time budget (round 7): every chunked pass below carries it
+    // and accumulates its synchronous slice work time into budget.spent
+    // (the awaited spawns and yields never count - the guard counts
+    // "without awaiting"). Over the limit a pass throws
+    // chunked.budgetSentinel; under any guard reading this converts death
+    // into graceful degradation: the catch below skips the flags and the
+    // half survives. The wall clock rides along for the bail report only.
+    const budget = {
+      spent: 0,
+      limitMs: HINT_BUDGET_MS,
+      now: () => System.Now(),
+    };
+    const buildStarted = System.Now();
     traceIt("app hints read begin");
     try {
       const read = await Process.RunAsync(p.fileReader(p.modelFiles.tokens));
@@ -106,13 +138,22 @@ function setup(ctx) {
       }
       // Chunked with yields at every stage: the tokens file reads as
       // ~125 KB of base64, decodes to ~94 KB of UTF-8, and the vocab
-      // build is the heaviest synchronous work of the build.
-      const tokensBytes = await chunked.decodeBase64(read.stdout);
+      // build is the heaviest synchronous work of the build. Every pass
+      // carries the budget.
+      const tokensBytes = await chunked.decodeBase64(read.stdout, undefined, budget);
       traceIt(`app hints b64 decode end bytes=${tokensBytes.length}`);
-      const tokens = await chunked.decodeUtf8(tokensBytes);
+      const tokens = await chunked.decodeUtf8(tokensBytes, undefined, budget);
       traceIt(`app hints utf8 decode end chars=${tokens.length}`);
-      const vocabStats = {};
-      const vocab = await chunked.bpeVocabAsync(tokens, undefined, vocabStats);
+      // The progress breadcrumbs: every stage emits up to PROGRESS_LINES_MAX
+      // lines while it runs, so a future death localizes INSIDE a stage
+      // (the round-6 trace could only say "between utf8 decode end and split
+      // end" - a window that covers all three vocab stages).
+      const vocabStats = {
+        onProgress: (stage, done, total) => {
+          traceIt(`app hints ${stage} progress=${done}/${total}`);
+        },
+      };
+      const vocab = await chunked.bpeVocabAsync(tokens, undefined, vocabStats, budget);
       traceIt(`app hints split end lines=${vocabStats.lines ?? 0}`);
       // The rank stage: the requirement's "sort". There IS no sort - the
       // rank is the negated line index (an O(n) map), chunked with yields;
@@ -124,11 +165,15 @@ function setup(ctx) {
       const wordsPath = p.join(dir, "hints.txt");
       // The utf8 encodes are chunked too: the vocab is ~100 KB of output
       // and its encode is one of the death stretch's linear builds.
-      const vocabBytes = await chunked.encodeUtf8(vocab);
-      await writeFile(p, vocabPath, vocabBytes);
+      const vocabBytes = await chunked.encodeUtf8(vocab, undefined, budget);
+      await writeFile(p, vocabPath, vocabBytes, budget);
       traceIt(`app hints write end file=bpe.vocab bytes=${vocabBytes.length}`);
-      const wordsBytes = await chunked.encodeUtf8(`${hints.HINT_WORDS.join("\n")}\n`);
-      await writeFile(p, wordsPath, wordsBytes);
+      const wordsBytes = await chunked.encodeUtf8(
+        `${hints.HINT_WORDS.join("\n")}\n`,
+        undefined,
+        budget,
+      );
+      await writeFile(p, wordsPath, wordsBytes, budget);
       traceIt(`app hints write end file=hints.txt bytes=${wordsBytes.length}`);
       hintFlagsCache = hints.hintFlagArgs(vocabPath, wordsPath);
       traceIt(
@@ -136,6 +181,18 @@ function setup(ctx) {
       );
       return hintFlagsCache;
     } catch (err) {
+      if (err === chunked.budgetSentinel) {
+        // The work-time budget bail: skip the hint flags for THIS process
+        // (a retry on the same host bails again), never cache flags from an
+        // aborted build, and keep dictation working. The two numbers say
+        // where the budget went - the accumulated VM work that tripped it,
+        // and the build's wall time (the spawn wall is awaited and
+        // guard-safe) - the next round reads them.
+        const elapsed = System.Now() - buildStarted;
+        traceIt(`app hints skipped budget=${Math.round(budget.spent)} wall=${Math.round(elapsed)}`);
+        hintFlagsCache = null;
+        return [];
+      }
       // Hints are an extra: the utterance proceeds without them, and the
       // next one retries (nothing cached).
       traceIt(`app hints state=none reason=throw message=${duckMessage(err)} retry=later`);
@@ -146,10 +203,11 @@ function setup(ctx) {
   /**
    * The one hint build attempt: dedupes the boot build and any utterance
    * that reaches it mid-flight. A settled FAILED attempt (nothing cached)
-   * clears itself so the next caller retries; a successful one is cached.
+   * clears itself so the next caller retries; a successful one is cached; a
+   * budget bail (null) settles the process without flags.
    */
   function ensureHints(p, source) {
-    if (hintFlagsCache !== undefined) return Promise.resolve(hintFlagsCache);
+    if (hintFlagsCache !== undefined) return Promise.resolve(hintFlagsCache ?? []);
     if (hintsBuild === null) {
       traceIt(`app hints build begin source=${source}`);
       hintsBuild = buildHintFlags(p).finally(() => {
@@ -160,9 +218,16 @@ function setup(ctx) {
   }
 
   /**
-   * The utterance path: the cached flags, or the build (boot or lazy).
+   * The utterance path: the cached flags, the process-level budget skip, or
+   * the build (boot or lazy).
    */
   async function hintFlagArgs(p) {
+    if (hintFlagsCache === null) {
+      // The budget bailed this process: dictation continues without hint
+      // flags (degraded accuracy, working dictation).
+      traceIt("app hints state=skipped reason=budget");
+      return [];
+    }
     if (hintFlagsCache !== undefined) {
       traceIt(`app hints state=cached flags=${hintFlagsCache.length}`);
       return hintFlagsCache;
@@ -234,14 +299,16 @@ function setup(ctx) {
    * Writes bytes through the profile's writer: base64 on stdin (the writer
    * decodes and creates the directory). The encode is chunked with yields -
    * a 5-minute recording's stdin is ~12.8 MB of base64. Throws readably when
-   * it fails.
+   * it fails. `budget` (optional) is the hint build's wall-clock budget: it
+   * rides into the encode's chunk checks (the recording path passes none -
+   * transcription cannot be skipped).
    */
-  async function writeFile(p, file, bytes) {
+  async function writeFile(p, file, bytes, budget) {
     const spec = p.fileWriter(file);
     const out = await Process.RunAsync({
       program: spec.program,
       args: spec.args,
-      stdin: await chunked.encodeBase64(bytes),
+      stdin: await chunked.encodeBase64(bytes, undefined, undefined, budget),
     });
     if (!out.ok) throw new Error(`Could not write ${file}: ${out.error ?? "the writer failed"}`);
   }

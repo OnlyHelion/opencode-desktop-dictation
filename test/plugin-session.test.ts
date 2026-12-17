@@ -316,7 +316,12 @@ interface AppHarness {
   provisions: { id: string; value: unknown }[];
 }
 
-function fakeAppContext(process: FakeProcess, platform: string, store: FakeStore) {
+function fakeAppContext(
+  process: FakeProcess,
+  platform: string,
+  store: FakeStore,
+  now: () => number = () => 0,
+) {
   const provisions: { id: string; value: unknown }[] = [];
   const ctx = {
     id: PLUGIN_ID,
@@ -338,7 +343,7 @@ function fakeAppContext(process: FakeProcess, platform: string, store: FakeStore
         return { Platform: platform, TempDir: () => TEMP_DIR };
       }
       if (name === "System") {
-        return { RandomId: () => "uuid-1", Now: () => 0 };
+        return { RandomId: () => "uuid-1", Now: now };
       }
       if (name === "Store") return store.service;
       throw new Error(`unexpected service: ${name}`);
@@ -352,10 +357,11 @@ function runAppHalf(
   store: FakeStore,
   platform = "windows",
   globals: Record<string, unknown> = {},
+  now: () => number = () => 0,
 ): AppHarness {
   const { captured, library } = fakePluginLibrary();
   loadHalf("app.js", { "@opencode/plugin": library }, globals);
-  const { ctx, provisions } = fakeAppContext(process, platform, store);
+  const { ctx, provisions } = fakeAppContext(process, platform, store, now);
   captured.app?.(ctx);
   return { ctx, process, store, provisions };
 }
@@ -920,6 +926,96 @@ test("the app half answers serially and each answer carries its request id", asy
   assert.equal(process.engineCalls().length, 2);
 });
 
+test("a budget-bailed hint build skips the flags and the session still delivers", async () => {
+  // Round 7's wall-clock budget: the clock jumps past the budget on its
+  // second reading (the build's first budget check), so the build bails at
+  // the tokens decode - before any hint file is written. The flags are
+  // skipped for the process, dictation works anyway, and nothing is cached
+  // as flags (a second request rebuilds nothing). No setTimeout in the
+  // globals: the boot build stays gated off, so the LAZY build is the one
+  // that bails.
+  let nowCalls = 0;
+  const jumpingNow = () => {
+    nowCalls += 1;
+    return nowCalls === 1 ? 0 : 500 * nowCalls;
+  };
+  const process = fakeProcess();
+  const store = fakeStore();
+  runAppHalf(process, store, "windows", {}, jumpingNow);
+  const speech = base64.encode(hostWav(Array.from({ length: 16000 }, () => 0.5)));
+  const result = (await requestTranscribe(store, speech)) as { ok: boolean; text?: string };
+  assert.deepEqual({ ...result }, { ok: true, text: "hello world" }, "the session delivers");
+  await settleTraces();
+  const lines = traceLinesOf(process);
+  assert.ok(
+    lines.some((line) => /app hints skipped budget=\d+/.test(line)),
+    `the bail must be traced: ${lines.join(" | ")}`,
+  );
+  assert.ok(
+    !lines.some((line) => line.includes("app hints write end")),
+    `a bailed build writes no hint files: ${lines.join(" | ")}`,
+  );
+  // The engine ran WITHOUT the hint flags.
+  const engineArgs = process.engineCalls()[0].args;
+  assert.ok(
+    !engineArgs.some((arg) => arg.startsWith("--hotwords") || arg.includes("bpe.vocab")),
+    `the bailed build must skip the hint flags: ${engineArgs.join(" ")}`,
+  );
+  // Nothing cached as flags: the second request skips without rebuilding.
+  const tokenReads = () =>
+    process.calls.filter((call) => call.args.join(" ").includes("ReadAllBytes")).length;
+  assert.equal(tokenReads(), 1, "the bailed build read the tokens once");
+  const result2 = (await requestTranscribe(store, speech, "req-2")) as { ok: boolean };
+  assert.equal(result2.ok, true);
+  await settleTraces();
+  const lines2 = traceLinesOf(process);
+  assert.ok(
+    lines2.some((line) => line.includes("app hints state=skipped reason=budget")),
+    `the skip must be traced per utterance: ${lines2.join(" | ")}`,
+  );
+  assert.equal(tokenReads(), 1, "the skipped process must not rebuild");
+  assert.equal(process.engineCalls().length, 2);
+  assert.ok(
+    !process.engineCalls()[1].args.some((arg) => arg.startsWith("--hotwords")),
+    "the second engine run also skips the flags",
+  );
+});
+
+test("a boot build that bails on the budget never kills the half", async () => {
+  // The boot build (round 5's gate: a macrotask yield exists, so the build
+  // rides at boot) bails on the wall-clock budget too. The half must
+  // survive the bail: setup completed, the first utterance delivers, and
+  // the flags stay skipped for the process.
+  let nowCalls = 0;
+  const jumpingNow = () => {
+    nowCalls += 1;
+    return nowCalls === 1 ? 0 : 500 * nowCalls;
+  };
+  const process = fakeProcess();
+  const store = fakeStore();
+  runAppHalf(process, store, "windows", fakeTimers().globals, jumpingNow);
+  // Let the boot chain settle (engineContext -> ensureHints -> bail).
+  await settleTraces();
+  await settleTraces();
+  const speech = base64.encode(hostWav(Array.from({ length: 16000 }, () => 0.5)));
+  const result = (await requestTranscribe(store, speech)) as { ok: boolean; text?: string };
+  assert.deepEqual({ ...result }, { ok: true, text: "hello world" }, "the half survived");
+  await settleTraces();
+  const lines = traceLinesOf(process);
+  assert.ok(
+    lines.some((line) => line.includes("app hints build begin source=boot")),
+    `the boot build must have run: ${lines.join(" | ")}`,
+  );
+  assert.ok(
+    lines.some((line) => /app hints skipped budget=\d+/.test(line)),
+    `the boot bail must be traced: ${lines.join(" | ")}`,
+  );
+  assert.ok(
+    !process.engineCalls()[0].args.some((arg) => arg.startsWith("--hotwords")),
+    "the first engine run skips the flags",
+  );
+});
+
 // ---------------------------------------------------------------------------
 // The window half: the session lifecycle against the fake store side.
 // ---------------------------------------------------------------------------
@@ -1206,8 +1302,8 @@ test("the window half encodes a cap-scale capture in chunks with yields", async 
 
 test("a 150 KB recording encodes in bounded chunks, not one pass", async () => {
   // The 2026-12-17 round encoded a 150 KB recording in ONE chunk
-  // (yields=0): the 32 KB rule must slice it into 150382 / 32766 = 5 chunks
-  // with 4 yields between them.
+  // (yields=0): the measured-cost rule (round 7: BASE64_CHUNK 16383) must
+  // slice it into 150382 / 16383 = 10 chunks with 9 yields between them.
   const big = new Uint8Array(150382);
   for (let i = 0; i < big.length; i++) big[i] = (i * 31 + 7) % 256;
   const capture = fakeCapture(big);
@@ -1226,7 +1322,7 @@ test("a 150 KB recording encodes in bounded chunks, not one pass", async () => {
   await harness.command("record").run(); // start
   await harness.command("record").run(); // stop -> chunked encode -> handoff
   await flush();
-  assert.equal(timers.yields(), 4, "the 150 KB encode must yield between its 5 chunks");
+  assert.equal(timers.yields(), 9, "the 150 KB encode must yield between its 10 chunks");
   assert.equal(received, base64.encode(big), "the chunked encode must equal the pure one");
   assert.deepEqual(harness.composer.insertText, ["x"]);
 });
@@ -1304,7 +1400,7 @@ test("a full session leaves disk breadcrumbs through the app half's writer", asy
   has("window level first=0.5000");
   has("window stop begin ticks=4");
   has("window stop done bytes=32056");
-  has("window encode chunks=1 yields=0");
+  has("window encode chunks=2 yields=1");
   has("window handoff begin");
   has("app handoff request queued id=uuid-");
   has("app transcribe begin input=42744");

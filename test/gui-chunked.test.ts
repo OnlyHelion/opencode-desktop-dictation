@@ -21,20 +21,53 @@ interface WavModule {
   MAX_SECONDS: number;
 }
 
+interface Budget {
+  spent: number;
+  limitMs: number;
+  now(): number;
+}
+
+interface VocabStats {
+  lines?: number;
+  ranked?: number;
+  joined?: number;
+  chunks?: number;
+  yields?: number;
+  onProgress?: (stage: string, done: number, total: number) => void;
+}
+
 interface Chunked {
   BASE64_CHUNK: number;
+  SAMPLE_CHUNK: number;
+  TEXT_CHUNK: number;
   UTF8_CHUNK: number;
   LINE_CHUNK: number;
+  PROGRESS_LINES_MAX: number;
+  budgetSentinel: { budgetExceeded: true };
   hostYield(): Promise<void>;
   hasMacrotaskYield(): boolean;
-  encodeBase64(bytes: Uint8Array, yieldToHost?: () => Promise<void>): Promise<string>;
-  decodeBase64(text: string, yieldToHost?: () => Promise<void>): Promise<Uint8Array>;
-  decodeUtf8(bytes: Uint8Array, yieldToHost?: () => Promise<void>): Promise<string>;
-  encodeUtf8(text: string, yieldToHost?: () => Promise<void>): Promise<Uint8Array>;
+  encodeBase64(
+    bytes: Uint8Array,
+    yieldToHost?: () => Promise<void>,
+    stats?: { chunks?: number; yields?: number },
+    budget?: Budget,
+  ): Promise<string>;
+  decodeBase64(
+    text: string,
+    yieldToHost?: () => Promise<void>,
+    budget?: Budget,
+  ): Promise<Uint8Array>;
+  decodeUtf8(
+    bytes: Uint8Array,
+    yieldToHost?: () => Promise<void>,
+    budget?: Budget,
+  ): Promise<string>;
+  encodeUtf8(text: string, yieldToHost?: () => Promise<void>, budget?: Budget): Promise<Uint8Array>;
   bpeVocabAsync(
     tokens: string,
     yieldToHost?: () => Promise<void>,
-    stats?: { lines?: number; ranked?: number; joined?: number },
+    stats?: VocabStats,
+    budget?: Budget,
   ): Promise<string>;
   prepareAsync(
     hostWav: Uint8Array,
@@ -50,11 +83,15 @@ const preprocess = loadGuiModule<{
 const base64 = loadGuiModule<{
   encode(bytes: Uint8Array): string;
   decode(text: string): Uint8Array;
+  scanInto(text: string, from: number, to: number, values: Int8Array, count: number): number;
 }>("base64.js");
 const utf8 = loadGuiModule<{ encode(t: string): Uint8Array; decode(b: Uint8Array): string }>(
   "utf8.js",
 );
-const hints = loadGuiModule<{ bpeVocab(tokens: string): string }>("hints.js");
+const hints = loadGuiModule<{
+  bpeVocab(tokens: string): string;
+  bpeRankLine(line: string, id: number): string;
+}>("hints.js");
 
 // The host-shaped RIFF the Audio service writes (LIST chunk and all), built
 // the same way the seam-2 tests build theirs.
@@ -117,14 +154,21 @@ test("the chunked pipeline matches the reference on a one-second utterance", asy
   const reference = preprocess.prepareUtterance(riff);
   assert.ok(chunkedOut && reference, "both paths must prepare a one-second utterance");
   assert.deepEqual([...chunkedOut.wav], [...reference.wav]);
-  // One second fits every chunk: the pass costs no yields at all.
-  assert.equal(yields.count(), 0);
+  // Round 7: SAMPLE_CHUNK is sized by measured per-slice cost (3072 samples),
+  // below one second of audio - a short utterance now costs BOUNDED yields
+  // (deterministically 20 at 16 kHz: five passes minus the trim's early exit)
+  // instead of none. The trade is deliberate: the 45x-slower numeric estimate
+  // put the old 16384-sample slice at ~230 ms against a 250 ms guard.
+  assert.ok(
+    yields.count() >= 1 && yields.count() <= 40,
+    `the yields must stay bounded (saw ${yields.count()})`,
+  );
 });
 
 test("the chunked pipeline matches the reference across chunk boundaries", async () => {
-  // 30 s = 480 k samples: 30 sample chunks per pass (16384 each), and a
-  // chunk's start (16384) is NOT a levelling-block multiple (160; 16384 %
-  // 160 = 64) - the block-edge re-computation has to agree with the whole
+  // 30 s = 480 k samples: 157 sample chunks per pass (3072 each), and a
+  // chunk's start (3072) is NOT a levelling-block multiple (160; 3072 %
+  // 160 = 32) - the block-edge re-computation has to agree with the whole
   // run exactly.
   const riff = hostRiff(constant(30 * wav.SAMPLE_RATE, 0.5));
   const yields = countingYield();
@@ -370,15 +414,17 @@ test("hasMacrotaskYield reports which rungs the sandbox declares", () => {
   assert.equal(chunked.hasMacrotaskYield(), false);
 });
 
-test("the worst per-slice synchronous cost stays far under the 250 ms guard", () => {
-  // Measured 2026-12-17 (node 26, this machine, real hint assets, 200
-  // iterations): the WORST slice of any stage is levelRangeInto over one
-  // 16384-sample chunk at 5.35 ms; utf8 decode 2.6 ms, blockPeaksInto
-  // 2.3 ms, encodePcmInto 2.1 ms, base64 scan/encode ~2 ms. A single slice
-  // would need a >45x-slower-than-node VM to reach the 250 ms guard.
-  // This pin is deliberately LOOSE (10x the measured worst): it cannot fail
-  // on a slower dev machine or a CI box, and it catches the pathological
-  // regression that would push a slice toward the guard.
+test("every stage's per-slice synchronous cost stays under the 1 ms rule", () => {
+  // Round 7 sizes EVERY slice by measured node cost: the worst per-slice
+  // synchronous cost of any stage stays under ~1 ms, so even a 250x-slower-
+  // than-node VM stays under the 250 ms guard per slice. The measured table
+  // (node 26, real assets, 2026-12-17) is in gui/chunked.js's header; the
+  // before-resize worst was levelRangeInto at 5.09 ms per 16384 samples.
+  // The pins here are deliberately LOOSE (3 ms = 3x the rule): they cannot
+  // fail on a slower dev machine or a CI box, and they catch a >3x
+  // regression toward the guard. Synthetic inputs stand in for the real
+  // assets (CI has none): 8193 vocab-shaped lines, multibyte text, random
+  // bytes, noise-scale samples.
   const level = loadGuiModule<{
     BLOCK: number;
     levelRangeInto(
@@ -389,17 +435,150 @@ test("the worst per-slice synchronous cost stays far under the 250 ms guard", ()
       target: Float32Array,
     ): void;
   }>("level.js");
-  const count = 16384; // SAMPLE_CHUNK: the per-slice size of every per-sample pass
+  const LOOSE_MS = 3.0;
+  const measureSlice = (label: string, iterations: number, fn: () => void) => {
+    for (let i = 0; i < 30; i++) fn(); // warm the JIT
+    const started = performance.now();
+    for (let i = 0; i < iterations; i++) fn();
+    const perSlice = (performance.now() - started) / iterations;
+    assert.ok(
+      perSlice < LOOSE_MS,
+      `${label} regressed toward the guard (${perSlice.toFixed(2)} ms/slice, rule ~1)`,
+    );
+  };
+
+  // The vocab stages: 8193 lines of vocab-shaped text (the real file's
+  // shape: a subword marker, a word, an id).
+  const vocabText = Array.from({ length: 8193 }, (_, i) => `\u2581word${i} ${i}`).join("\n");
+  const vocabLines = vocabText.split("\n");
+  measureSlice("split stage", 100, () => {
+    const slice = vocabText.slice(0, chunked.TEXT_CHUNK);
+    const parts = slice.split("\n");
+    parts.pop();
+    const sink: string[] = [];
+    for (const part of parts) {
+      const line = part.endsWith("\r") ? part.slice(0, -1) : part;
+      if (line !== "") sink.push(line);
+    }
+  });
+  measureSlice("rank stage", 100, () => {
+    const sink: string[] = [];
+    for (let id = 0; id < chunked.LINE_CHUNK; id++)
+      sink.push(hints.bpeRankLine(vocabLines[id], id));
+  });
+  const ranked = vocabLines.map((line, id) => hints.bpeRankLine(line, id));
+  measureSlice("join stage", 100, () => ranked.slice(0, chunked.LINE_CHUNK).join(""));
+
+  // The utf8 decode stage: multibyte text, one UTF8_CHUNK slice ending at a
+  // sequence start (the stage's own walk).
+  const multibyte = "caf\u00e9 \u2581b \u4e16\u754c \ud83d\ude00 ".repeat(2000);
+  const multibyteBytes = utf8.encode(multibyte);
+  measureSlice("utf8 decode", 100, () => {
+    let to = Math.min(chunked.UTF8_CHUNK, multibyteBytes.length);
+    while (to < multibyteBytes.length && (multibyteBytes[to] & 0xc0) === 0x80) to++;
+    utf8.decode(multibyteBytes.subarray(0, to));
+  });
+
+  // The base64 scan stage: one BASE64_CHUNK slice of real base64 text.
+  const scanBytes = new Uint8Array(64 * 1024);
+  for (let i = 0; i < scanBytes.length; i++) scanBytes[i] = (i * 7919) % 256;
+  const scanText = base64.encode(scanBytes);
+  const scanValues = new Int8Array(scanText.length);
+  measureSlice("base64 scan", 100, () => {
+    base64.scanInto(scanText, 0, chunked.BASE64_CHUNK, scanValues, 0);
+  });
+
+  // The numeric worst: levelRangeInto over one SAMPLE_CHUNK slice.
+  const count = 3072;
+  assert.equal(count, chunked.SAMPLE_CHUNK, "the pin measures the real SAMPLE_CHUNK");
   const samples = constant(count, 0.5);
   const gains = new Float64Array(Math.ceil(count / level.BLOCK));
   const target = new Float32Array(count);
-  // Warm up (JIT), then measure the slice the same way the pipeline drives it.
-  for (let i = 0; i < 50; i++) level.levelRangeInto(samples, 0, count, gains, target);
-  const started = performance.now();
-  for (let i = 0; i < 200; i++) level.levelRangeInto(samples, 0, count, gains, target);
-  const perSliceMs = (performance.now() - started) / 200;
-  assert.ok(
-    perSliceMs < 60,
-    `the worst per-slice cost regressed toward the guard (${perSliceMs.toFixed(2)} ms/slice)`,
+  measureSlice("levelRange", 200, () => {
+    level.levelRangeInto(samples, 0, count, gains, target);
+  });
+});
+
+test("the budget bail throws the sentinel between slices", async () => {
+  // The work-time budget (round 7): each slice's synchronous time
+  // accumulates into budget.spent (the awaited yields and host calls never
+  // count); a build over its limit throws the sentinel at the FIRST slice's
+  // check. The hint build catches it and degrades gracefully (gui/app.js);
+  // here the contract itself is pinned. The clock advances 500 ms per
+  // reading, so every slice's accumulated time is 500.
+  const advancingNow = () => {
+    let t = 0;
+    return () => (t += 500);
+  };
+  const overBudget = (): Budget => ({ spent: 0, limitMs: 100, now: advancingNow() });
+  const roomBudget = (): Budget => ({ spent: 0, limitMs: 100_000, now: advancingNow() });
+  const isSentinel = (err: unknown) => err === chunked.budgetSentinel;
+  await assert.rejects(
+    () => chunked.bpeVocabAsync("a\nb\n", undefined, undefined, overBudget()),
+    isSentinel,
   );
+  await assert.rejects(
+    () => chunked.decodeUtf8(utf8.encode("hello"), undefined, overBudget()),
+    isSentinel,
+  );
+  await assert.rejects(() => chunked.encodeUtf8("hello", undefined, overBudget()), isSentinel);
+  await assert.rejects(
+    () => chunked.decodeBase64(base64.encode(scanProbe()), undefined, overBudget()),
+    isSentinel,
+  );
+  await assert.rejects(
+    () => chunked.encodeBase64(scanProbe(), undefined, undefined, overBudget()),
+    isSentinel,
+  );
+  // A budget with room: the same calls complete with the same results (the
+  // accumulated slice times stay under the limit).
+  assert.equal(
+    await chunked.bpeVocabAsync("a\nb\n", undefined, undefined, roomBudget()),
+    hints.bpeVocab("a\nb\n"),
+  );
+  assert.equal(
+    await chunked.decodeUtf8(utf8.encode("caf\u00e9"), undefined, roomBudget()),
+    "caf\u00e9",
+  );
+  // No budget at all: unchanged behaviour.
+  assert.equal(await chunked.bpeVocabAsync("a\nb\n"), hints.bpeVocab("a\nb\n"));
+});
+
+// A few bytes to base64 for the decode-side budget pins.
+function scanProbe(): Uint8Array {
+  return new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+}
+
+test("the progress hook fires per stage, bounded and monotonic", async () => {
+  // 10k-line vocab: the split scans ~90 KB in 32768-char slices, rank and
+  // join map 1024 lines per slice. Every stage emits at most
+  // PROGRESS_LINES_MAX lines, done is 1-based and monotonic, and no line
+  // claims the last chunk (the stage-end line closes it).
+  const tokens = Array.from({ length: 10_000 }, (_, i) => `word${i} ${i}`).join("\n");
+  const events: { stage: string; done: number; total: number }[] = [];
+  const stats: VocabStats = {
+    onProgress: (stage, done, total) => events.push({ stage, done, total }),
+  };
+  const built = await chunked.bpeVocabAsync(tokens, undefined, stats);
+  assert.equal(built, hints.bpeVocab(tokens), "the progress hook changes no result");
+  for (const stage of ["split", "rank", "join"]) {
+    const list = events.filter((e) => e.stage === stage);
+    assert.ok(list.length >= 1, `${stage} must emit progress for a big vocab`);
+    assert.ok(
+      list.length <= chunked.PROGRESS_LINES_MAX,
+      `${stage} progress must stay bounded (saw ${list.length})`,
+    );
+    let lastDone = 0;
+    for (const e of list) {
+      assert.ok(e.done > lastDone, `${stage} progress must be monotonic`);
+      assert.ok(e.done < e.total, `${stage} progress never claims the last chunk`);
+      lastDone = e.done;
+    }
+  }
+  // A small vocab: one chunk per stage - no progress lines at all.
+  const smallEvents: unknown[] = [];
+  await chunked.bpeVocabAsync("a\nb\n", undefined, {
+    onProgress: (...args: unknown[]) => smallEvents.push(args),
+  });
+  assert.equal(smallEvents.length, 0, "a single-chunk stage emits no progress lines");
 });
