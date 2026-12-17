@@ -31,21 +31,60 @@
 //     enough that the await-reset reading holds with a wide margin (below),
 //     and P4c(b) settles which reading the guard actually is.
 //
-// The measured per-slice synchronous cost (node 26, this machine, real hint
-// assets, 200 iterations): the WORST slice of any stage is 5.4 ms
-// (levelRangeInto, 16384 samples); utf8 decode 2.6 ms, blockPeaksInto 2.3 ms,
-// encodePcmInto 2.1 ms, base64 scan/encode and utf8 encode ~2 ms, everything
-// else under 1 ms. A single slice would need a >45x-slower-than-node VM to
-// reach the 250 ms guard; the 32 KB rule keeps it that way at every recording
-// length. (The cap-scale whole-stage wall times: prepare 3.6 s, base64 decode
-// 0.5 s, base64 encode 0.15 s, the hint build ~10 ms - all of it sliced.)
+// Round 7 sizes EVERY slice by measured node cost, not by character count
+// alone. The rule: the worst per-slice synchronous cost of any stage stays
+// under ~1 ms on node, so even a 250x-slower-than-node VM stays under the
+// 250 ms guard per slice. Measured 2026-12-17 (node 26, this machine, real
+// assets - tokens.txt 79451 chars / 8193 vocab lines, 30 s of noise-scale
+// audio, 15-300 iterations per stage, avg/max):
 //
-// The 32 KB rule: no single chunk of any encode/decode/prepare pass carries
-// more than ~32 KB of data. The 2026-12-17 real-host round died inside the
-// first utterance's prepare->engine stretch with a 150 KB recording encoding
-// in ONE chunk (yields=0) and the hint-vocab build running as one atomic
-// pass - on the host's interpreted VM even the old 196608-sized slices
-// approach the 250 ms guard. Every slice below is ~32 KB of data or less.
+//   stage             slice size   avg ms   max ms   (before round 7)
+//   base64 scan       32766 ch     1.17     1.98     (BASE64_CHUNK 32766)
+//   base64 emit        8192 gr     0.09     0.15     (GROUP_CHUNK unchanged)
+//   base64 encode     32766 b      0.48     0.79     (same slice, cheaper now)
+//   utf8 decode       32768 b      2.07     2.48     (UTF8_CHUNK 32768)
+//   utf8 encode       32768 ch     0.14     0.34     (same slice, cheaper now)
+//   split stage       32768 ch     0.12     0.39     (TEXT_CHUNK unchanged -
+//   rank stage         1024 ln     0.04     0.17      already <= ~1 ms per
+//   join stage         1024 ln     0.01     0.08      slice; measured, kept)
+//   pcm decode+peak   16384 sm     0.02     0.08     (SAMPLE_CHUNK 16384)
+//   blockPeaks        16384 sm     2.03     2.44     (same constant)
+//   levelRange        16384 sm     5.09     5.75     (same constant)
+//   encodePcm         16384 sm     0.41*    ~3.1     (*scaled from 2.21@16384)
+//   trim scan         16384 sm     0.00     0.00
+//
+// After the round-7 resize (this module's constants): base64 scan 16383 ch
+// ~0.6 ms, utf8 decode 8192 b ~0.5 ms, levelRange 3072 sm ~1.0 ms,
+// blockPeaks ~0.4 ms, encodePcm ~0.4 ms - every stage under ~1 ms avg,
+// every max under ~1.2 ms. test/gui-chunked.test.ts pins every stage.
+//
+// The cost of the resize: MORE yields. A 1 s recording no longer fits one
+// sample chunk (16000 > 3072), so even a short utterance pays ~20 yields -
+// at the host's observed yield-cycle cost (best data point: ~3 yields in
+// 42 ms wall, work included) that is tens to low-hundreds of ms on a typical
+// utterance. Deliberate trade: the 45x-slower numeric estimate put the old
+// 16384-sample levelRange slice at ~230 ms - the guard is 250, and one slow
+// moment kills the half. Surviving beats being fast.
+//
+// The work-time budget (round 7): the hint build passes a `budget`
+// ({ spent, limitMs, now }) to every chunked pass it runs; eachChunk
+// accumulates the synchronous slice work time into spent (the VM's compute -
+// never the awaited host calls or the yields) and throws `budgetSentinel`
+// when spent exceeds limitMs. The guard counts "without awaiting": the
+// spawns are awaited and guard-safe, so a WALL budget would bail every
+// healthy build (the node proof measured read 173 ms + vocab write 178 ms of
+// spawn wall against ~10 ms of compute). The work-time budget bails only
+// when the VM's own work is excessive - under ANY guard reading this converts
+// death into graceful degradation: the build aborts, hint flags are skipped
+// for the process, dictation works. The budget is the hint build's - the
+// recording and engine passes never carry one (transcription cannot be
+// skipped).
+//
+// The old 32 KB rule survives as a floor, not a ceiling: no slice carries
+// more than ~32 KB of data (the new slices are ~2-6 KB). The 2026-12-17
+// real-host round died inside the first utterance's prepare->engine stretch
+// with a 150 KB recording encoding in ONE chunk (yields=0) and the hint-vocab
+// build running as one atomic pass.
 //
 // Async glue, not a seam-1 pure module: the pure passes it drives stay pure
 // (test/gui-chunked.test.ts pins chunked === whole on the pipeline vectors).
@@ -59,24 +98,46 @@ const utf8 = require("./utf8.js");
 
 // Characters (decode scan) or bytes (encode) per slice. A multiple of 3: an
 // encoded slice boundary never lands inside a 3-byte group, so no "=" pad
-// ever appears mid-stream.
-const BASE64_CHUNK = 32766; // 3 * 10922, under 32 KB
-// Value groups per decode emit slice: 8192 groups = 24576 bytes out.
+// ever appears mid-stream. Sized by measured cost: the scan slice was 1.17 ms
+// avg / 1.98 max at 32766 (over the ~1 ms rule); 16383 halves it (~0.6 ms).
+const BASE64_CHUNK = 16383; // 3 * 5461, under 32 KB
+// Value groups per decode emit slice: 8192 groups = 24576 bytes out. Measured
+// 0.09 ms avg / 0.15 max - already under the rule, kept.
 const GROUP_CHUNK = 8192;
-// Samples per slice of the pipeline's per-sample passes: 16384 samples =
-// 32 KB of int16 audio (the WAV representation; a second fits one slice, so
-// a short utterance still costs no yields). Deliberately NOT a multiple of
-// the 160-sample levelling block (16384 % 160 = 64): slice edges stay off
-// the block grid, so blockPeaksInto's boundary re-computation is exercised
-// at every slice edge.
-const SAMPLE_CHUNK = 16384;
+// Samples per slice of the pipeline's per-sample passes. Sized by the worst
+// numeric stage: levelRangeInto measured 5.09 ms avg / 5.75 max at 16384 -
+// the 45x-slower numeric estimate put that slice at ~230 ms against a 250 ms
+// guard, no margin. 3072 samples brings every numeric stage under ~1 ms
+// (levelRange ~1.0, blockPeaks ~0.4, encodePcm ~0.4, pcm decode ~0.0, trim
+// scan ~0.0). Deliberately NOT a multiple of the 160-sample levelling block
+// (3072 % 160 = 32): slice edges stay off the block grid, so blockPeaksInto's
+// boundary re-computation is exercised at every slice edge. The cost: a 1 s
+// recording (16000 samples) no longer fits one slice - short utterances pay
+// bounded yields (~20) instead of none (the header's trade-off note).
+const SAMPLE_CHUNK = 3072;
 // Bytes per utf8 decode slice; a slice end walks forward over continuation
-// bytes to a sequence start, so no multi-byte sequence is ever split.
-const UTF8_CHUNK = 32768;
-// Characters per vocab-split scan slice.
+// bytes to a sequence start, so no multi-byte sequence is ever split. Sized
+// by measured cost: the decode slice was 2.07 ms avg / 2.48 max at 32768
+// (over the rule); 8192 brings it to ~0.5 ms. The encode shares the constant
+// (0.14 ms at 32768, cheaper now).
+const UTF8_CHUNK = 8192;
+// Characters per vocab-split scan slice. Measured 0.12 ms avg / 0.39 max at
+// 32768 - already under the rule (the round-7 measurement: the split stage
+// was never the cost problem; the budget bail and the progress breadcrumbs
+// are its defense). Kept.
 const TEXT_CHUNK = 32768;
-// Vocab lines per rank/join slice.
+// Vocab lines per rank/join slice. Measured: rank 0.04 ms avg / 0.17 max,
+// join 0.01 ms avg / 0.08 max at 1024 lines - already under the rule, kept.
 const LINE_CHUNK = 1024;
+// Progress breadcrumbs per stage: the bound on the trace lines a single
+// stage may emit while it runs (the stage-end line closes it).
+const PROGRESS_LINES_MAX = 8;
+
+// The budget sentinel: a unique frozen object (identity, never instanceof -
+// the halves load in different realms). Thrown by every chunked pass when the
+// caller's work-time budget is exceeded; caught by the hint build, which
+// turns it into graceful degradation (gui/app.js).
+const budgetSentinel = Object.freeze({ budgetExceeded: true });
 
 /**
  * Yields the VM back to the host event loop, ladder and all (see the header):
@@ -101,23 +162,49 @@ function hostYield() {
 
 /**
  * Runs `work(from, to)` over [0, length) in slices of `chunk`, awaiting
- * `yieldToHost` between slices (never after the last one: a small recording
- * costs no yields). With `stats`, counts the slices and the yields - the
- * trace file reports observed numbers, not computed ones.
+ * `yieldToHost` between slices (never after the last one). With `opts`,
+ * fills `opts.stats` (the slice and yield counts), enforces `opts.budget`
+ * (the work-time check between slices: the synchronous time of each slice
+ * accumulates into budget.spent - the awaited yields and host calls never
+ * count - and over limitMs throws budgetSentinel; the hint build's
+ * graceful-degradation path), and calls `opts.progress` (every stride-th
+ * slice, bounded by PROGRESS_LINES_MAX lines per stage; `done`/`total` are
+ * 1-based chunk counts).
  * @param {number} length
  * @param {number} chunk
  * @param {() => Promise} yieldToHost
  * @param {(from: number, to: number) => void} work
- * @param {{ chunks?: number, yields?: number }} [stats]
+ * @param {{ stats?: { chunks?: number, yields?: number },
+ *   budget?: { spent: number, limitMs: number, now: () => number },
+ *   progress?: { stage: string, emit: (done: number, total: number) => void } }}
+ *   [opts]
  */
-async function eachChunk(length, chunk, yieldToHost, work, stats) {
+async function eachChunk(length, chunk, yieldToHost, work, opts = {}) {
+  const total = Math.ceil(length / chunk);
+  // The progress stride: at most PROGRESS_LINES_MAX lines per stage.
+  const stride =
+    opts.progress === undefined ? 0 : Math.max(1, Math.ceil(total / PROGRESS_LINES_MAX));
   for (let start = 0; start < length; start += chunk) {
     const end = Math.min(start + chunk, length);
-    work(start, end);
-    if (stats !== undefined) stats.chunks = (stats.chunks ?? 0) + 1;
+    if (opts.budget !== undefined) {
+      // The slice's synchronous work time is the budget's unit: only the
+      // time inside work() counts (the guard counts "without awaiting";
+      // the yields and the host calls between passes are awaited).
+      const before = opts.budget.now();
+      work(start, end);
+      opts.budget.spent += opts.budget.now() - before;
+      if (opts.budget.spent > opts.budget.limitMs) throw budgetSentinel;
+    } else {
+      work(start, end);
+    }
+    const done = Math.ceil(end / chunk);
+    if (opts.stats !== undefined) opts.stats.chunks = (opts.stats.chunks ?? 0) + 1;
+    if (opts.progress !== undefined && done < total && done % stride === 0) {
+      opts.progress.emit(done, total);
+    }
     if (end < length) {
       await yieldToHost();
-      if (stats !== undefined) stats.yields = (stats.yields ?? 0) + 1;
+      if (opts.stats !== undefined) opts.stats.yields = (opts.stats.yields ?? 0) + 1;
     }
   }
 }
@@ -129,9 +216,12 @@ async function eachChunk(length, chunk, yieldToHost, work, stats) {
  * @param {() => Promise} [yieldToHost]
  * @param {{ chunks?: number, yields?: number }} [stats] filled with the
  *   observed slice and yield counts
+ * @param {{ spent: number, limitMs: number, now: () => number }} [budget]
+ *   the work-time budget: each slice's synchronous work time accumulates
+ *   into spent; over limitMs throws budgetSentinel
  * @returns {Promise<string>}
  */
-async function encodeBase64(bytes, yieldToHost = hostYield, stats) {
+async function encodeBase64(bytes, yieldToHost = hostYield, stats, budget) {
   const parts = [];
   await eachChunk(
     bytes.length,
@@ -140,7 +230,7 @@ async function encodeBase64(bytes, yieldToHost = hostYield, stats) {
     (from, to) => {
       parts.push(base64.encode(bytes.subarray(from, to)));
     },
-    stats,
+    { stats, budget },
   );
   return parts.join("");
 }
@@ -151,21 +241,36 @@ async function encodeBase64(bytes, yieldToHost = hostYield, stats) {
  * group boundaries. Same validation as the pure decode, same result.
  * @param {string} text
  * @param {() => Promise} [yieldToHost]
+ * @param {{ spent: number, limitMs: number, now: () => number }} [budget]
+ *   the work-time budget: each slice's synchronous work time accumulates
+ *   into spent; over limitMs throws budgetSentinel
  * @returns {Promise<Uint8Array>}
  */
-async function decodeBase64(text, yieldToHost = hostYield) {
+async function decodeBase64(text, yieldToHost = hostYield, budget) {
   const values = new Int8Array(text.length);
   let count = 0;
-  await eachChunk(text.length, BASE64_CHUNK, yieldToHost, (from, to) => {
-    count = base64.scanInto(text, from, to, values, count);
-  });
+  await eachChunk(
+    text.length,
+    BASE64_CHUNK,
+    yieldToHost,
+    (from, to) => {
+      count = base64.scanInto(text, from, to, values, count);
+    },
+    { budget },
+  );
   if (count % 4 !== 0) throw new Error("Invalid base64: bad length");
   const groups = count / 4;
   const out = new Uint8Array(groups * 3);
   let size = 0;
-  await eachChunk(groups, GROUP_CHUNK, yieldToHost, (from, to) => {
-    size = base64.emitInto(values, count, from, to, out, size);
-  });
+  await eachChunk(
+    groups,
+    GROUP_CHUNK,
+    yieldToHost,
+    (from, to) => {
+      size = base64.emitInto(values, count, from, to, out, size);
+    },
+    { budget },
+  );
   return size === out.length ? out : out.subarray(0, size);
 }
 
@@ -178,9 +283,12 @@ async function decodeBase64(text, yieldToHost = hostYield) {
  * identically.
  * @param {Uint8Array} bytes
  * @param {() => Promise} [yieldToHost]
+ * @param {{ spent: number, limitMs: number, now: () => number }} [budget]
+ *   the work-time budget: each slice's synchronous decode time accumulates
+ *   into spent; over limitMs throws budgetSentinel
  * @returns {Promise<string>}
  */
-async function decodeUtf8(bytes, yieldToHost = hostYield) {
+async function decodeUtf8(bytes, yieldToHost = hostYield, budget) {
   const parts = [];
   let from = 0;
   while (from < bytes.length) {
@@ -188,7 +296,14 @@ async function decodeUtf8(bytes, yieldToHost = hostYield) {
     // A position inside a sequence (a continuation byte, 0x80..0xbf) drags
     // that whole sequence into this slice; past it the next byte is a lead.
     while (to < bytes.length && (bytes[to] & 0xc0) === 0x80) to++;
-    parts.push(utf8.decode(bytes.subarray(from, to)));
+    if (budget !== undefined) {
+      const before = budget.now();
+      parts.push(utf8.decode(bytes.subarray(from, to)));
+      budget.spent += budget.now() - before;
+      if (budget.spent > budget.limitMs) throw budgetSentinel;
+    } else {
+      parts.push(utf8.decode(bytes.subarray(from, to)));
+    }
     from = to;
     if (from < bytes.length) await yieldToHost();
   }
@@ -203,9 +318,12 @@ async function decodeUtf8(bytes, yieldToHost = hostYield) {
  * arrays concatenate through one native-copy pass - no quadratic +=.
  * @param {string} text
  * @param {() => Promise} [yieldToHost]
+ * @param {{ spent: number, limitMs: number, now: () => number }} [budget]
+ *   the work-time budget: each slice's synchronous encode time accumulates
+ *   into spent; over limitMs throws budgetSentinel
  * @returns {Promise<Uint8Array>}
  */
-async function encodeUtf8(text, yieldToHost = hostYield) {
+async function encodeUtf8(text, yieldToHost = hostYield, budget) {
   const parts = [];
   let from = 0;
   while (from < text.length) {
@@ -217,7 +335,14 @@ async function encodeUtf8(text, yieldToHost = hostYield) {
       if (code < 0xdc00 || code > 0xdfff) break;
       to++;
     }
-    parts.push(utf8.encode(text.slice(from, to)));
+    if (budget !== undefined) {
+      const before = budget.now();
+      parts.push(utf8.encode(text.slice(from, to)));
+      budget.spent += budget.now() - before;
+      if (budget.spent > budget.limitMs) throw budgetSentinel;
+    } else {
+      parts.push(utf8.encode(text.slice(from, to)));
+    }
     from = to;
     if (from < text.length) await yieldToHost();
   }
@@ -242,40 +367,70 @@ async function encodeUtf8(text, yieldToHost = hostYield) {
  * bounding. The pure composition stays the reference (seam-1 pins it).
  * @param {string} tokens
  * @param {() => Promise} [yieldToHost]
- * @param {{ lines?: number, ranked?: number, joined?: number }} [stats]
- *   observed stage sizes for the trace file
+ * @param {{ lines?: number, ranked?: number, joined?: number,
+ *   onProgress?: (stage: string, done: number, total: number) => void }} [stats]
+ *   observed stage sizes for the trace file; `onProgress`, when present, is
+ *   called per stage with 1-based chunk counts (every stride-th slice, at
+ *   most PROGRESS_LINES_MAX lines per stage - the breadcrumbs that localize
+ *   a future death INSIDE a stage)
+ * @param {{ spent: number, limitMs: number, now: () => number }} [budget]
+ *   the work-time budget: each slice's synchronous work time accumulates
+ *   into spent; over limitMs throws budgetSentinel
  * @returns {Promise<string>}
  */
-async function bpeVocabAsync(tokens, yieldToHost = hostYield, stats) {
+async function bpeVocabAsync(tokens, yieldToHost = hostYield, stats, budget) {
+  // The progress hooks: one per stage, only when the caller asked.
+  const progressFor = (stage) =>
+    stats !== undefined && typeof stats.onProgress === "function"
+      ? { stage, emit: (done, total) => stats.onProgress(stage, done, total) }
+      : undefined;
   const lines = [];
   let rest = "";
-  await eachChunk(tokens.length, TEXT_CHUNK, yieldToHost, (from, to) => {
-    const slice = rest === "" ? tokens.slice(from, to) : rest + tokens.slice(from, to);
-    const parts = slice.split("\n");
-    // The popped tail is the partial line: it carries NO trailing "\r"
-    // strip (no delimiter followed it - the pure split keeps such a "\r").
-    rest = parts.pop() ?? "";
-    for (const part of parts) {
-      const line = part.endsWith("\r") ? part.slice(0, -1) : part;
-      if (line !== "") lines.push(line); // the empty-line filter rides here
-    }
-  });
+  await eachChunk(
+    tokens.length,
+    TEXT_CHUNK,
+    yieldToHost,
+    (from, to) => {
+      const slice = rest === "" ? tokens.slice(from, to) : rest + tokens.slice(from, to);
+      const parts = slice.split("\n");
+      // The popped tail is the partial line: it carries NO trailing "\r"
+      // strip (no delimiter followed it - the pure split keeps such a "\r").
+      rest = parts.pop() ?? "";
+      for (const part of parts) {
+        const line = part.endsWith("\r") ? part.slice(0, -1) : part;
+        if (line !== "") lines.push(line); // the empty-line filter rides here
+      }
+    },
+    { budget, progress: progressFor("split") },
+  );
   if (rest !== "") lines.push(rest);
   if (stats !== undefined) stats.lines = lines.length;
 
   const ranked = [];
-  await eachChunk(lines.length, LINE_CHUNK, yieldToHost, (from, to) => {
-    for (let id = from; id < to; id++) ranked.push(hints.bpeRankLine(lines[id], id));
-  });
+  await eachChunk(
+    lines.length,
+    LINE_CHUNK,
+    yieldToHost,
+    (from, to) => {
+      for (let id = from; id < to; id++) ranked.push(hints.bpeRankLine(lines[id], id));
+    },
+    { budget, progress: progressFor("rank") },
+  );
   if (stats !== undefined) stats.ranked = ranked.length;
 
   // Join per slice, then concatenate the slice strings: every join is a
   // bounded primitive pass, and the few slice strings concatenate cheaply
   // (the host's string model makes per-character += quadratic - avoided).
   const sliceStrings = [];
-  await eachChunk(ranked.length, LINE_CHUNK, yieldToHost, (from, to) => {
-    sliceStrings.push(ranked.slice(from, to).join(""));
-  });
+  await eachChunk(
+    ranked.length,
+    LINE_CHUNK,
+    yieldToHost,
+    (from, to) => {
+      sliceStrings.push(ranked.slice(from, to).join(""));
+    },
+    { budget, progress: progressFor("join") },
+  );
   const vocab = sliceStrings.join("");
   if (stats !== undefined) stats.joined = vocab.length;
   return vocab;
@@ -412,6 +567,8 @@ module.exports = {
   UTF8_CHUNK,
   TEXT_CHUNK,
   LINE_CHUNK,
+  PROGRESS_LINES_MAX,
+  budgetSentinel,
   hostYield,
   hasMacrotaskYield,
   encodeBase64,
