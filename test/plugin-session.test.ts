@@ -1,0 +1,786 @@
+// Seam 2: the plugin halves driven against fake hosts (spec #45's story 37).
+// The window half's dictation lifecycle and the app half's engine path are
+// observed through what the halves DO to their fake hosts: the commands and
+// pills they register, the services they call, the processes they spawn.
+//
+// The halves load through testutil/load-half.ts (the host's evaluation
+// pattern: CommonJS in a vm context, injected require). The load-path pins
+// live in test/plugin-halves.test.ts.
+import assert from "node:assert/strict";
+import test from "node:test";
+import { loadGuiModule } from "../testutil/load-gui.ts";
+import { loadHalf } from "../testutil/load-half.ts";
+
+// The host library: defineWindow/defineApp capture their setup functions.
+function fakePluginLibrary() {
+  const captured: { window?: (ctx: unknown) => void; app?: (ctx: unknown) => void } = {};
+  return {
+    captured,
+    library: {
+      contract: "1.21",
+      defineWindow: (setup: (ctx: unknown) => void) => {
+        captured.window = setup;
+        return { __opencodeBrand: "PluginHalf" };
+      },
+      defineApp: (setup: (ctx: unknown) => void) => {
+        captured.app = setup;
+        return { __opencodeBrand: "PluginHalf" };
+      },
+    },
+  };
+}
+
+// A minimal ScriptSignal stand-in.
+function fakeSignal<T>() {
+  const callbacks: ((...args: T[]) => void)[] = [];
+  return {
+    callbacks,
+    Connect: (cb: (...args: T[]) => void) => {
+      callbacks.push(cb);
+      return { Connected: true, Disconnect: () => {} };
+    },
+    Once: (cb: (...args: T[]) => void) => {
+      callbacks.push(cb);
+      return { Connected: true, Disconnect: () => {} };
+    },
+    Wait: () => Promise.resolve(undefined as T),
+    Fire: (...args: T[]) => {
+      for (const cb of callbacks) cb(...args);
+    },
+    Version: () => callbacks.length,
+  };
+}
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+// ---------------------------------------------------------------------------
+// The app half: the Contracts-provided transcription path.
+// ---------------------------------------------------------------------------
+
+interface SpawnCall {
+  program: string;
+  args: string[];
+  stdin?: string;
+  timeout?: number;
+}
+
+interface FakeProcess {
+  calls: SpawnCall[];
+  service: { RunAsync: (spec: Record<string, unknown>) => Promise<Record<string, unknown>> };
+  engineCalls: () => SpawnCall[];
+}
+
+const WIN_POWERSHELL = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+const ENGINE =
+  "C:\\Users\\t\\AppData\\Local\\opencode-desktop-dictation\\sherpa\\bin\\sherpa-onnx-offline.exe";
+const MODELS = "C:\\Users\\t\\AppData\\Local\\opencode-desktop-dictation\\models";
+const TEMP_DIR = "C:\\Users\\t\\AppData\\Local\\Temp\\plugin-data";
+
+const base64 = loadGuiModule<{ encode(bytes: Uint8Array): string; decode(t: string): Uint8Array }>(
+  "base64.js",
+);
+const utf8 = loadGuiModule<{ encode(t: string): Uint8Array; decode(b: Uint8Array): string }>(
+  "utf8.js",
+);
+
+// Builds a host-shaped RIFF/WAVE (with a LIST chunk) of int16 samples.
+function hostWav(samples: number[]): Uint8Array {
+  const dataBytes = samples.length * 2;
+  const body = 12 + 8 + 16 + 8 + dataBytes;
+  const out = new Uint8Array(12 + body);
+  const view = new DataView(out.buffer);
+  let cursor = 0;
+  const ascii = (text: string) => {
+    for (let i = 0; i < text.length; i++) out[cursor++] = text.charCodeAt(i);
+  };
+  const u32 = (value: number) => {
+    view.setUint32(cursor, value, true);
+    cursor += 4;
+  };
+  const u16 = (value: number) => {
+    view.setUint16(cursor, value, true);
+    cursor += 2;
+  };
+  ascii("RIFF");
+  u32(body);
+  ascii("WAVE");
+  ascii("LIST");
+  u32(4);
+  ascii("INFO");
+  ascii("fmt ");
+  u32(16);
+  u16(1);
+  u16(1);
+  u32(16000);
+  u32(32000);
+  u16(2);
+  u16(16);
+  ascii("data");
+  u32(dataBytes);
+  for (const sample of samples) {
+    view.setInt16(cursor, Math.round(sample * 32768), true);
+    cursor += 2;
+  }
+  return out;
+}
+
+// The happy-path spawn answers: writers succeed, the tokens read returns a
+// tiny vocab, the facts query answers root + cores, the engine one JSON line.
+const defaultScript = (call: SpawnCall): Record<string, unknown> => {
+  const command = call.args.join(" ");
+  if (call.stdin !== undefined) return { ok: true, code: 0, stdout: "", stderr: "" };
+  if (command.includes("ReadAllBytes")) {
+    return { ok: true, code: 0, stdout: base64.encode(utf8.encode("<unk> 0\n▁b 1\n")), stderr: "" };
+  }
+  if (command.includes("LOCALAPPDATA")) {
+    return { ok: true, code: 0, stdout: "C:\\Users\\t\\AppData\\Local\n8\n16\n", stderr: "" };
+  }
+  return { ok: true, code: 0, stdout: '{"text": "hello world"}\n', stderr: "" };
+};
+
+// The scripted Process service: routes each spawn by its shape and records
+// every call.
+function fakeProcess(
+  script: (call: SpawnCall) => Record<string, unknown> = defaultScript,
+): FakeProcess {
+  const calls: SpawnCall[] = [];
+  return {
+    calls,
+    engineCalls: () => calls.filter((call) => call.program.endsWith("sherpa-onnx-offline.exe")),
+    service: {
+      RunAsync: async (spec: Record<string, unknown>) => {
+        const call: SpawnCall = {
+          program: String(spec.program),
+          args: (spec.args as string[]) ?? [],
+          stdin: spec.stdin as string | undefined,
+          timeout: spec.timeout as number | undefined,
+        };
+        calls.push(call);
+        return script(call);
+      },
+    },
+  };
+}
+
+interface TranscribeApi {
+  transcribe: (
+    wavB64: string,
+  ) => Promise<{ ok: true; text: string } | { ok: false; message: string }>;
+}
+
+interface AppHarness {
+  ctx: Record<string, unknown>;
+  process: FakeProcess;
+  provided: { id: string; value: TranscribeApi };
+}
+
+function fakeAppContext(process: FakeProcess, platform = "windows") {
+  let provided: { id: string; value: TranscribeApi } | null = null;
+  const ctx = {
+    id: "opencode-desktop-dictation",
+    half: "app",
+    contract: "1.21",
+    options: {},
+    CreateSignal: () => fakeSignal(),
+    GetService: (name: string) => {
+      if (name === "Contracts") {
+        return {
+          Provide: (id: string, value: TranscribeApi) => {
+            provided = { id, value };
+            return { Withdraw: () => {}, Refresh: () => {} };
+          },
+        };
+      }
+      if (name === "Process") return process.service;
+      if (name === "App") {
+        return { Platform: platform, TempDir: () => TEMP_DIR };
+      }
+      if (name === "System") {
+        return { RandomId: () => "uuid-1", Now: () => 0 };
+      }
+      throw new Error(`unexpected service: ${name}`);
+    },
+  };
+  return {
+    ctx,
+    process,
+    getProvided: () => provided,
+  };
+}
+
+function runAppHalf(process: FakeProcess, platform = "windows"): AppHarness {
+  const { captured, library } = fakePluginLibrary();
+  loadHalf("app.js", { "@opencode/plugin": library });
+  const { ctx, process: fake, getProvided } = fakeAppContext(process, platform);
+  captured.app?.(ctx);
+  const provided = getProvided();
+  assert.ok(provided, "the app half must Provide the contract");
+  return { ctx, process: fake, provided };
+}
+
+test("the app half provides the transcription contract under the plugin id", () => {
+  const harness = runAppHalf(fakeProcess());
+  assert.equal(harness.provided.id, "opencode-desktop-dictation.transcribe");
+  assert.equal(typeof harness.provided.value.transcribe, "function");
+});
+
+test("a captured buffer decodes through the one-shot CLI against the legacy assets", async () => {
+  const process = fakeProcess();
+  const harness = runAppHalf(process);
+  const speech = Array.from({ length: 16000 }, () => 0.5); // 1 s at 0.5
+  const result = await harness.provided.value.transcribe(base64.encode(hostWav(speech)));
+  assert.deepEqual({ ...result }, { ok: true, text: "hello world" });
+
+  // One host-facts query, one tokens read, three file writes, one engine run.
+  assert.equal(process.engineCalls().length, 1);
+  const engine = process.engineCalls()[0];
+  assert.equal(engine.program, ENGINE);
+  assert.deepEqual(
+    [...engine.args],
+    [
+      "--print-args=false",
+      `--tokens=${MODELS}\\tokens.txt`,
+      `--encoder=${MODELS}\\encoder.int8.onnx`,
+      `--decoder=${MODELS}\\decoder.int8.onnx`,
+      `--joiner=${MODELS}\\joiner.int8.onnx`,
+      "--model-type=nemo_transducer",
+      "--num-threads=8",
+      "--decoding-method=modified_beam_search",
+      "--modeling-unit=bpe",
+      `--bpe-vocab=${TEMP_DIR}\\bpe.vocab`,
+      `--hotwords-file=${TEMP_DIR}\\hints.txt`,
+      "--hotwords-score=2.5",
+      `${TEMP_DIR}\\rec-uuid-1.wav`,
+    ],
+  );
+
+  // The WAV that reached the writer is the prepared one: canonical header,
+  // the whole second kept, and levelled (raw 0.5 would encode as 16383).
+  const wavWrites = process.calls.filter((call) => call.stdin !== undefined);
+  const recording = wavWrites.find(
+    (call) => call.program === WIN_POWERSHELL && call.args.join(" ").includes("rec-uuid-1.wav"),
+  );
+  assert.ok(recording, "the recording must be written through the profile writer");
+  const bytes = base64.decode(recording.stdin as string);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const ascii = (offset: number) =>
+    String.fromCharCode(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
+  assert.equal(ascii(0), "RIFF");
+  assert.equal(ascii(8), "WAVE");
+  assert.equal(view.getUint32(40, true), 32000, "one second of samples kept");
+  const peak = Math.max(
+    ...Array.from({ length: 16000 }, (_, i) => Math.abs(view.getInt16(44 + i * 2, true))),
+  );
+  assert.ok(peak > 20000, `levelling must lift the 0.5 speech (peak ${peak})`);
+});
+
+test("the host facts, the tokens read and the hint files are cached per process", async () => {
+  const process = fakeProcess();
+  const harness = runAppHalf(process);
+  const speech = base64.encode(hostWav(Array.from({ length: 16000 }, () => 0.5)));
+  await harness.provided.value.transcribe(speech);
+  const afterFirst = process.calls.length;
+  await harness.provided.value.transcribe(speech);
+  // The second utterance spawns only the recording writer and the engine.
+  assert.equal(process.calls.length - afterFirst, 2);
+  assert.equal(process.engineCalls().length, 2);
+});
+
+test("a silent recording is no-speech: empty text, no engine spawn", async () => {
+  const process = fakeProcess();
+  const harness = runAppHalf(process);
+  const result = await harness.provided.value.transcribe(
+    base64.encode(hostWav(Array.from({ length: 16000 }, () => 0))),
+  );
+  assert.deepEqual({ ...result }, { ok: true, text: "" });
+  assert.equal(process.engineCalls().length, 0, "the engine must not spawn for no-speech");
+});
+
+test("an engine that cannot start surfaces a readable missing-engine error", async () => {
+  const process = fakeProcess((call) => {
+    const fallback = defaultScript(call);
+    if (call.program.endsWith("sherpa-onnx-offline.exe")) {
+      return { ok: false, code: undefined, stdout: "", stderr: "", error: "program not found" };
+    }
+    return fallback;
+  });
+  const harness = runAppHalf(process);
+  const result = await harness.provided.value.transcribe(
+    base64.encode(hostWav(Array.from({ length: 16000 }, () => 0.5))),
+  );
+  assert.equal(result.ok, false);
+  assert.ok(result.message.includes("not found"), result.message);
+  assert.ok(result.message.includes("sherpa-onnx-offline.exe"), result.message);
+});
+
+test("an engine failure quotes its last readable stderr line", async () => {
+  const process = fakeProcess((call) => {
+    if (call.program.endsWith("sherpa-onnx-offline.exe")) {
+      return {
+        ok: false,
+        code: 1,
+        stdout: "",
+        stderr: "config dump\nStarted\n\u001b[1;31monnxruntime error: bad shape\u001b[m\n",
+      };
+    }
+    return defaultScript(call);
+  });
+  const harness = runAppHalf(process);
+  const result = await harness.provided.value.transcribe(
+    base64.encode(hostWav(Array.from({ length: 16000 }, () => 0.5))),
+  );
+  assert.equal(result.ok, false);
+  assert.equal(result.message, "onnxruntime error: bad shape");
+});
+
+test("a decode timeout is its own readable message", async () => {
+  const process = fakeProcess((call) => {
+    if (call.program.endsWith("sherpa-onnx-offline.exe")) {
+      return { ok: false, code: undefined, stdout: "", stderr: "", timedOut: true };
+    }
+    return defaultScript(call);
+  });
+  const harness = runAppHalf(process);
+  const result = await harness.provided.value.transcribe(
+    base64.encode(hostWav(Array.from({ length: 16000 }, () => 0.5))),
+  );
+  assert.equal(result.ok, false);
+  assert.equal(result.message, "Transcription timed out");
+});
+
+test("garbage input is a readable failure, never a crash", async () => {
+  const harness = runAppHalf(fakeProcess());
+  const result = await harness.provided.value.transcribe("not base64 !!");
+  assert.equal(result.ok, false);
+  assert.equal(typeof result.message, "string");
+  assert.ok(result.message.length > 0);
+});
+
+// ---------------------------------------------------------------------------
+// The window half: the dictation session lifecycle against a fake host.
+// ---------------------------------------------------------------------------
+
+interface FakeCapture {
+  startCalls: unknown[];
+  result: unknown;
+  throwOnStart?: Error;
+  stopCount: () => number;
+  isCancelled: () => boolean;
+  setRecording: (recording: boolean) => void;
+  level: ReturnType<typeof fakeSignal<number>>;
+  handle: Record<string, unknown>;
+}
+
+function fakeCapture(wavBytes: Uint8Array): FakeCapture {
+  const level = fakeSignal<number>();
+  let recording = true;
+  let cancelled = false;
+  let stops = 0;
+  const handle: Record<string, unknown> = {
+    StopAsync: async () => {
+      stops++;
+      return wavBytes;
+    },
+    Cancel: () => {
+      cancelled = true;
+      recording = false;
+    },
+    Recording: () => recording,
+    Level: level,
+  };
+  return {
+    startCalls: [],
+    // The default capture result is the handle itself; the unavailable-mic
+    // test overrides it with null.
+    result: handle,
+    stopCount: () => stops,
+    isCancelled: () => cancelled,
+    setRecording: (value: boolean) => {
+      recording = value;
+    },
+    level,
+    handle,
+  };
+}
+
+interface FakeClock {
+  now: () => number;
+  globals: Record<string, unknown>;
+  tick: (ms: number) => void;
+  intervals: { id: number; ms: number; alive: boolean }[];
+}
+
+function fakeClock(): FakeClock {
+  let now = 1_000_000;
+  const intervals: { id: number; ms: number; cb: () => void; alive: boolean }[] = [];
+  let nextId = 1;
+  return {
+    now: () => now,
+    globals: {
+      setInterval: (cb: () => void, ms: number) => {
+        const id = nextId++;
+        intervals.push({ id, ms, cb, alive: true });
+        return id;
+      },
+      clearInterval: (id: number) => {
+        const found = intervals.find((it) => it.id === id);
+        if (found) found.alive = false;
+      },
+    },
+    tick: (ms: number) => {
+      now += ms;
+      for (const it of intervals) {
+        if (!it.alive) continue;
+        const times = Math.max(1, Math.floor(ms / it.ms));
+        for (let k = 0; k < times; k++) it.cb();
+      }
+    },
+    intervals,
+  };
+}
+
+interface ComposerState {
+  active: boolean;
+  insertText: string[];
+  setText: string[];
+  focus: number;
+}
+
+interface ToastState {
+  infos: [string, string | undefined][];
+  errors: [string, string | undefined][];
+}
+
+// The contribution shapes the window half registers (CommandSpec /
+// ComposerPillSpec, the fields the tests read).
+interface RegisteredCommand {
+  id: string;
+  title?: string;
+  description?: string;
+  bind?: string;
+  editable?: boolean;
+  hidden?: boolean;
+  run: (...args: unknown[]) => unknown;
+}
+
+interface RegisteredPill {
+  id: string;
+  show?: (props: unknown) => unknown;
+  run?: (props: unknown) => void;
+}
+
+interface WindowHarness {
+  commands: RegisteredCommand[];
+  pills: RegisteredPill[];
+  audio: FakeCapture;
+  clock: FakeClock;
+  composer: ComposerState;
+  toast: ToastState;
+  copied: string[];
+  contractsUsed: string[];
+  command: (id: string) => RegisteredCommand;
+  statusPill: RegisteredPill;
+  show: () => unknown;
+  setEngineApi: (api: unknown) => void;
+}
+
+function runWindowHalf(capture: FakeCapture, clock: FakeClock, engineApi: unknown): WindowHarness {
+  const { captured, library } = fakePluginLibrary();
+  loadHalf("init.js", { "@opencode/plugin": library }, clock.globals);
+  const commands: RegisteredCommand[] = [];
+  const pills: RegisteredPill[] = [];
+  const composer: ComposerState = { active: true, insertText: [], setText: [], focus: 0 };
+  const toast: ToastState = { infos: [], errors: [] };
+  const copied: string[] = [];
+  const contractsUsed: string[] = [];
+  let api = engineApi;
+  const ctx = {
+    id: "opencode-desktop-dictation",
+    half: "window",
+    contract: "1.21",
+    options: {},
+    CreateSignal: () => fakeSignal(),
+    GetService: (name: string) => {
+      switch (name) {
+        case "Audio":
+          return {
+            StartCaptureAsync: async (opts: unknown) => {
+              capture.startCalls.push(opts);
+              if (capture.throwOnStart !== undefined) throw capture.throwOnStart;
+              return capture.result;
+            },
+          };
+        case "Composer":
+          return {
+            Active: () => composer.active,
+            InsertText: (text: string) => composer.insertText.push(text),
+            SetText: (text: string) => composer.setText.push(text),
+            Focus: () => composer.focus++,
+          };
+        case "Toast":
+          return {
+            Info: (title: string, description?: string) => toast.infos.push([title, description]),
+            Error: (title: string, description?: string) => toast.errors.push([title, description]),
+          };
+        case "Contracts":
+          return {
+            Use: (id: string) => {
+              contractsUsed.push(id);
+              return {
+                State: () => "active",
+                Get: () => api,
+                Generation: () => 1,
+                Changed: fakeSignal(),
+              };
+            },
+          };
+        case "System":
+          return {
+            Now: () => clock.now(),
+            CopyText: (text: string) => copied.push(text),
+            RandomId: () => "uuid-1",
+          };
+        default:
+          throw new Error(`unexpected service: ${name}`);
+      }
+    },
+    AddCommand: (spec: RegisteredCommand) => {
+      commands.push(spec);
+      return { Withdraw: () => {}, Refresh: () => {} };
+    },
+    AddComposerPill: (spec: RegisteredPill) => {
+      pills.push(spec);
+      return { Withdraw: () => {}, Refresh: () => {} };
+    },
+    Disposing: fakeSignal(),
+  };
+  captured.window?.(ctx);
+  const command = (id: string) => {
+    const found = commands.find((spec) => spec.id === id);
+    assert.ok(found, `command ${id} must be registered`);
+    return found;
+  };
+  const statusPill = pills.find((pill) => pill.id === "status");
+  assert.ok(statusPill, "the status pill must be registered");
+  return {
+    commands,
+    pills,
+    audio: capture,
+    clock,
+    composer,
+    toast,
+    copied,
+    contractsUsed,
+    command,
+    statusPill,
+    show: () => statusPill.show?.({ sessionId: "s1", directory: "K:/" }) ?? null,
+    setEngineApi: (next: unknown) => {
+      api = next;
+    },
+  };
+}
+
+const SPEECH = new Uint8Array([1, 2, 3, 4]); // stand-in host capture bytes
+
+function recordingHarness(text = "hello world") {
+  const capture = fakeCapture(SPEECH);
+  const clock = fakeClock();
+  const api: TranscribeApi = { transcribe: async () => ({ ok: true as const, text }) };
+  const harness = runWindowHalf(capture, clock, api);
+  return { harness, capture, clock, api };
+}
+
+test("the window half registers the record, stop and cancel commands and the status pill", () => {
+  const { harness } = recordingHarness();
+  assert.equal(harness.commands.length, 3);
+  const record = harness.command("record");
+  assert.equal(record.bind, "mod+d");
+  // Enter-stop and Escape-cancel fire while the composer has focus, stay out
+  // of the palette, and decline the key when no session is active.
+  for (const id of ["stop", "cancel"]) {
+    const spec = harness.command(id);
+    assert.equal(spec.editable, true, `${id} must be editable`);
+    assert.equal(spec.hidden, true, `${id} stays out of the palette`);
+  }
+  assert.equal(harness.command("stop").bind, "enter");
+  assert.equal(harness.command("cancel").bind, "escape");
+  assert.equal(harness.pills.length, 1);
+  assert.equal(harness.statusPill.id, "status");
+  assert.equal(typeof harness.statusPill.run, "function");
+  assert.deepEqual(harness.contractsUsed, ["opencode-desktop-dictation.transcribe"]);
+});
+
+test("mod+d starts a 16 kHz mono capture and the pill shows Listening", async () => {
+  const { harness, capture } = recordingHarness();
+  await harness.command("record").run();
+  // The opts object comes from the gui realm; spread it into this realm for
+  // the strict comparison.
+  assert.deepEqual(
+    capture.startCalls.map((opts) => ({ ...(opts as Record<string, unknown>) })),
+    [{ sampleRate: 16000, channels: 1, format: "wav", maxSeconds: 300 }],
+  );
+  const view = harness.show() as { label: string } | null;
+  assert.ok(view, "the pill shows while recording");
+  assert.ok(view.label.startsWith("Listening 0:00"), view.label);
+});
+
+test("mod+d again stops, transcribes, and inserts the transcript once at the caret", async () => {
+  const { harness, capture, api } = recordingHarness("dictation works");
+  const calls: string[] = [];
+  api.transcribe = async (wavB64: string) => {
+    calls.push(wavB64);
+    return { ok: true as const, text: "dictation works" };
+  };
+  await harness.command("record").run(); // start
+  await harness.command("record").run(); // stop
+  assert.equal(capture.stopCount(), 1);
+  assert.deepEqual(calls, [base64.encode(SPEECH)], "the captured buffer crosses as base64");
+  assert.deepEqual(harness.composer.insertText, ["dictation works"]);
+  assert.deepEqual(harness.composer.setText, [], "the baseline is never rewritten");
+  assert.equal(harness.composer.focus, 1, "focus returns to the composer");
+  assert.equal(harness.show(), null, "the pill hides when idle");
+});
+
+test("Enter and Escape decline while idle, so the composer keeps them", () => {
+  const { harness } = recordingHarness();
+  assert.equal(harness.command("stop").run(), false);
+  assert.equal(harness.command("cancel").run(), false);
+});
+
+test("Escape cancels mid-recording: the capture is discarded, the composer untouched", async () => {
+  const { harness, capture } = recordingHarness();
+  await harness.command("record").run();
+  harness.command("cancel").run();
+  assert.ok(capture.isCancelled(), "the capture must be cancelled, not stopped");
+  assert.equal(capture.stopCount(), 0);
+  assert.deepEqual(harness.composer.insertText, []);
+  assert.deepEqual(harness.toast.infos, []);
+  assert.deepEqual(harness.toast.errors, []);
+  assert.equal(harness.show(), null);
+});
+
+test("the pill click stops the recording (the pointer path)", async () => {
+  const { harness, capture } = recordingHarness();
+  await harness.command("record").run();
+  harness.statusPill.run?.({ sessionId: "s1", directory: "K:/" });
+  await flush();
+  assert.equal(capture.stopCount(), 1);
+});
+
+test("Enter is held during the final pass: it neither sends nor re-stops", async () => {
+  const { harness, capture } = recordingHarness();
+  let release: ((value: { ok: true; text: string }) => void) | undefined;
+  harness.setEngineApi({
+    transcribe: () =>
+      new Promise<{ ok: true; text: string }>((resolve) => {
+        release = resolve;
+      }),
+  });
+  await harness.command("record").run(); // start
+  const stopping = harness.command("record").run(); // stop -> transcribing, pending
+  // finish() suspends at StopAsync first; let the microtasks run so the
+  // transcribe call (and the release assignment above) has happened.
+  await flush();
+  // While decoding: Enter is swallowed (the send must not beat the transcript)
+  // and Escape belongs to the host again; the capture is not re-stopped.
+  assert.notEqual(harness.command("stop").run(), false);
+  assert.equal(harness.command("cancel").run(), false);
+  assert.equal(capture.stopCount(), 1);
+  release?.({ ok: true, text: "late" });
+  await stopping;
+  await flush();
+  assert.deepEqual(harness.composer.insertText, ["late"]);
+});
+
+test("a missing engine is a readable toast, and no capture starts", async () => {
+  const capture = fakeCapture(SPEECH);
+  const harness = runWindowHalf(capture, fakeClock(), null);
+  await harness.command("record").run();
+  assert.equal(capture.startCalls.length, 0, "no capture with no engine");
+  assert.equal(harness.toast.errors.length, 1);
+  assert.equal(harness.toast.errors[0][0], "Dictation error");
+  assert.ok((harness.toast.errors[0][1] ?? "").length > 0);
+});
+
+test("an engine failure toasts its message and leaves the composer alone", async () => {
+  const { harness } = recordingHarness();
+  harness.setEngineApi({
+    transcribe: async () => ({ ok: false as const, message: "engine exploded" }),
+  });
+  await harness.command("record").run();
+  await harness.command("record").run();
+  assert.deepEqual(harness.toast.errors, [["Dictation error", "engine exploded"]]);
+  assert.deepEqual(harness.composer.insertText, []);
+  assert.equal(harness.show(), null, "the session ends on failure");
+});
+
+test("an empty transcript is the no-speech notice, nothing is inserted", async () => {
+  const { harness } = recordingHarness("");
+  await harness.command("record").run();
+  await harness.command("record").run();
+  assert.deepEqual(harness.toast.infos, [["No speech detected", undefined]]);
+  assert.deepEqual(harness.composer.insertText, []);
+});
+
+test("a closed composer gets the clipboard fallback, never a silent loss", async () => {
+  const { harness } = recordingHarness("orphan words");
+  harness.composer.active = false;
+  await harness.command("record").run();
+  await harness.command("record").run();
+  assert.deepEqual(harness.copied, ["orphan words"]);
+  assert.deepEqual(harness.composer.insertText, []);
+  assert.ok(harness.toast.infos.some(([title]) => title === "Transcript copied to clipboard"));
+});
+
+test("the host auto-stop (Recording false) finishes the session", async () => {
+  const { harness, capture } = recordingHarness("five minutes up");
+  await harness.command("record").run();
+  capture.setRecording(false);
+  harness.clock.tick(1000);
+  await flush();
+  assert.equal(capture.stopCount(), 1, "the session must finish on the host's auto-stop");
+  assert.deepEqual(harness.composer.insertText, ["five minutes up"]);
+});
+
+test("the pill tracks elapsed time, the level meter and the heard state", async () => {
+  const { harness, capture } = recordingHarness();
+  await harness.command("record").run();
+  harness.clock.tick(5000);
+  capture.level.Fire(0.5);
+  capture.level.Fire(0.5);
+  let view = harness.show() as { label: string; tone: string } | null;
+  assert.ok(view);
+  assert.ok(view.label.startsWith("Listening 0:05"), view.label);
+  assert.ok(view.label.includes("▅▅"), `the meter rides the label: ${view.label}`);
+  assert.equal(view.tone, "success", "a recent level above SOUND_LEVEL is heard");
+  // Two seconds of silence later the heard state decays, the elapsed grows.
+  harness.clock.tick(2000);
+  view = harness.show() as { label: string; tone: string } | null;
+  assert.ok(view);
+  assert.ok(view.label.startsWith("Listening 0:07"), view.label);
+  assert.equal(view.tone, "warning");
+});
+
+test("an unavailable microphone is a readable toast, not a crash", async () => {
+  const capture = fakeCapture(SPEECH);
+  capture.result = null;
+  const harness = runWindowHalf(capture, fakeClock(), {
+    transcribe: async () => ({ ok: true as const, text: "x" }),
+  });
+  await harness.command("record").run();
+  assert.equal(harness.toast.errors.length, 1);
+  assert.ok((harness.toast.errors[0][1] ?? "").toLowerCase().includes("microphone"));
+  assert.equal(harness.show(), null);
+});
+
+test("a throwing capture start toasts its message", async () => {
+  const capture = fakeCapture(SPEECH);
+  capture.throwOnStart = new Error("mic denied");
+  const harness = runWindowHalf(capture, fakeClock(), {
+    transcribe: async () => ({ ok: true as const, text: "x" }),
+  });
+  await harness.command("record").run();
+  assert.equal(harness.toast.errors.length, 1);
+  assert.ok(harness.toast.errors[0][1]?.includes("mic denied"));
+  assert.equal(harness.show(), null);
+});
