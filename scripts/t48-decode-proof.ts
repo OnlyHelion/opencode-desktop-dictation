@@ -171,9 +171,13 @@ interface TranscribeResult {
 }
 
 let appSetup: ((ctx: unknown) => void) | undefined;
-let provided:
-  | { id: string; value: { transcribe(wavB64: string): Promise<TranscribeResult> } }
-  | undefined;
+const provisions: {
+  id: string;
+  value: {
+    transcribe?(wavB64: string): Promise<TranscribeResult>;
+    write?(text: string): Promise<void>;
+  };
+}[] = [];
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "t48-decode-proof-"));
 
 loadHalf("app.js", {
@@ -195,9 +199,12 @@ const ctx = {
         return {
           Provide: (
             id: string,
-            value: { transcribe(wavB64: string): Promise<TranscribeResult> },
+            value: {
+              transcribe?(wavB64: string): Promise<TranscribeResult>;
+              write?(text: string): Promise<void>;
+            },
           ) => {
-            provided = { id, value };
+            provisions.push({ id, value });
           },
         };
       case "Process":
@@ -215,7 +222,11 @@ const ctx = {
   },
 };
 appSetup?.(ctx);
-if (provided === undefined) throw new Error("the app half did not Provide the contract");
+const provided = provisions.find((p) => p.id === "opencode-desktop-dictation.transcribe");
+if (provided === undefined || provided.value.transcribe === undefined) {
+  throw new Error("the app half did not Provide the contract");
+}
+const transcribe = provided.value.transcribe;
 console.log(`contract: ${provided.id}`);
 console.log(`temp dir: ${tempDir}`);
 
@@ -242,12 +253,12 @@ console.log(
 console.log(`tone:   ${FIXTURE} (${toneBytes.length} bytes)`);
 
 const speechStarted = Date.now();
-const speechResult = await provided.value.transcribe(guiBase64.encode(speechHostWav));
+const speechResult = await transcribe(guiBase64.encode(speechHostWav));
 const speechMs = Date.now() - speechStarted;
 console.log(`speech result (${speechMs} ms): ${JSON.stringify(speechResult)}`);
 
 const toneStarted = Date.now();
-const toneResult = await provided.value.transcribe(guiBase64.encode(toneBytes));
+const toneResult = await transcribe(guiBase64.encode(toneBytes));
 const toneMs = Date.now() - toneStarted;
 console.log(`tone result (${toneMs} ms): ${JSON.stringify(toneResult)}`);
 

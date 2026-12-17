@@ -21,9 +21,24 @@
 const plugin = require("@opencode/plugin");
 const utf8 = require("./utf8.js");
 const chunked = require("./chunked.js");
+const trace = require("./trace.js");
 const engine = require("./engine.js");
 const hints = require("./hints.js");
 const { platformProfile } = require("./profile.js");
+
+// Duck-typed message: a rejection from the host is a foreign-realm Error, and
+// `instanceof Error` would miss it.
+function duckMessage(err) {
+  return err !== null && typeof err === "object" && typeof err.message === "string"
+    ? err.message
+    : String(err);
+}
+
+// Trace-file number formatting: four decimals, or "?" when the stage never
+// filled the measurement.
+function fmt(value) {
+  return typeof value === "number" ? value.toFixed(4) : "?";
+}
 
 /**
  * @param {AppContext} ctx
@@ -33,6 +48,19 @@ function setup(ctx) {
   const Process = ctx.GetService("Process");
   const App = ctx.GetService("App");
   const System = ctx.GetService("System");
+
+  // The diagnostic breadcrumbs (#48): buffered until the one path query
+  // answers, never throws, and call sites fire-and-forget - tracing must not
+  // add latency to, or break, a dictation path.
+  const tracer = trace.createTracer({
+    platform: App.Platform,
+    run: (spec) => Process.RunAsync(spec),
+    now: () => System.Now(),
+  });
+  tracer.boot();
+  const traceIt = (text) => {
+    void tracer.write(text);
+  };
 
   // { profile, physical, logical } once resolved; null until the first
   // utterance pays for the host-facts query.
@@ -99,7 +127,10 @@ function setup(ctx) {
    * prepared).
    */
   async function hintFlagArgs(p) {
-    if (hintFlagsCache !== undefined) return hintFlagsCache;
+    if (hintFlagsCache !== undefined) {
+      traceIt(`app hints state=cached flags=${hintFlagsCache.length}`);
+      return hintFlagsCache;
+    }
     hintFlagsCache = [];
     try {
       const read = await Process.RunAsync(p.fileReader(p.modelFiles.tokens));
@@ -114,9 +145,15 @@ function setup(ctx) {
         await writeFile(p, vocab, utf8.encode(hints.bpeVocab(tokens)));
         await writeFile(p, words, utf8.encode(`${hints.HINT_WORDS.join("\n")}\n`));
         hintFlagsCache = hints.hintFlagArgs(vocab, words);
+        traceIt(
+          `app hints state=${hintFlagsCache.length === 0 ? "none" : `flags=${hintFlagsCache.length}`}`,
+        );
+      } else {
+        traceIt(`app hints state=none reason=read-failed`);
       }
-    } catch {
+    } catch (err) {
       // Hints are an extra: stay on the empty fallback.
+      traceIt(`app hints state=none reason=throw message=${duckMessage(err)}`);
     }
     return hintFlagsCache;
   }
@@ -128,15 +165,36 @@ function setup(ctx) {
    * @param {string} wavB64 base64 of the host capture's WAV bytes
    */
   async function transcribe(wavB64) {
+    traceIt(`app transcribe begin input=${wavB64.length}`);
     try {
       // Both stretches are chunked with yields (gui/chunked.js): the decode
       // is ~12.8 MB of base64 at the 5-minute cap, the preparation four
       // passes over 4.8 M samples. No synchronous block approaches the
       // host's 250 ms guard at any recording length.
       const hostBytes = await chunked.decodeBase64(wavB64);
-      const prepared = await chunked.prepareAsync(hostBytes);
+      const stats = {};
+      let prepared;
+      try {
+        prepared = await chunked.prepareAsync(hostBytes, undefined, stats);
+      } catch (err) {
+        traceIt(`app prepare kind=throw message=${duckMessage(err)}`);
+        throw err;
+      }
+      traceIt(
+        `app decode done samples=${stats.samples ?? "?"} peak=${fmt(stats.peak)} rms=${fmt(stats.rms)}`,
+      );
       // No speech: nothing to decode, no engine spawn (the window toasts).
-      if (prepared === undefined) return { ok: true, text: "" };
+      if (prepared === undefined) {
+        traceIt(`app trim kept=${stats.kept ?? 0} reason=${stats.reason ?? "unknown"}`);
+        traceIt(`app prepare kind=no-speech reason=${stats.reason ?? "unknown"}`);
+        traceIt("app contract end ok=true text=0");
+        return { ok: true, text: "" };
+      }
+      traceIt(
+        `app level post-peak=${fmt(stats.postPeak)} gain=${fmt(stats.gainMin)}-${fmt(stats.gainMax)}`,
+      );
+      traceIt(`app trim kept=${stats.kept}`);
+      traceIt(`app prepare kind=utterance bytes=${prepared.wav.length}`);
       const { profile: p, physical, logical } = await engineContext();
       const dir = App.TempDir();
       if (typeof dir !== "string" || dir === "") {
@@ -150,30 +208,37 @@ function setup(ctx) {
         wav: wavPath,
         hints: await hintFlagArgs(p),
       });
+      traceIt("app engine begin");
       const out = await Process.RunAsync({
         program: p.enginePath,
         args,
         timeout: engine.CLI_TIMEOUT_S,
       });
+      traceIt(
+        `app engine end code=${out.code ?? "null"} stdout=${out.stdout?.length ?? 0} stderr=${out.stderr?.length ?? 0}` +
+          (out.timedOut ? " timedOut=true" : "") +
+          (out.error !== undefined ? ` error=${out.error === "" ? "unspecified" : out.error}` : ""),
+      );
       if (out.error !== undefined) {
         const detail = out.error === "" ? "" : ` (${out.error})`;
         throw new Error(`Engine binary not found: ${p.enginePath}${detail}`);
       }
       if (out.timedOut) throw new Error("Transcription timed out");
       if (!out.ok) throw new Error(engine.engineFailureQuote(out.stderr, out.code ?? null));
-      return { ok: true, text: engine.parseSherpaOutput(out.stdout) };
+      const text = engine.parseSherpaOutput(out.stdout);
+      traceIt(`app contract end ok=true text=${text.length}`);
+      return { ok: true, text };
     } catch (err) {
-      // Duck-typed message: a rejection from the host is a foreign-realm
-      // Error, and `instanceof Error` would miss it.
-      const message =
-        err !== null && typeof err === "object" && typeof err.message === "string"
-          ? err.message
-          : String(err);
+      const message = duckMessage(err);
+      traceIt(`app contract end ok=false message=${message}`);
       return { ok: false, message };
     }
   }
 
   Contracts.Provide(`${ctx.id}.transcribe`, { transcribe });
+  // The window half forwards its trace points here (it has no Process
+  // service); the tracer coalesces and appends them to the one log file.
+  Contracts.Provide(`${ctx.id}.trace`, { write: (text) => tracer.write(text) });
 }
 
 module.exports = plugin.defineApp(setup);

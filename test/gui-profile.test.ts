@@ -19,6 +19,8 @@ interface Profile {
   enginePath: string;
   modelFiles: { tokens: string; encoder: string; decoder: string; joiner: string };
   hostFacts: { program: string; args: string[] };
+  tracePath: (assetRoot: string, fileName: string) => string;
+  traceWriter: (path: string) => { program: string; args: string[] };
   fileReader: (path: string) => { program: string; args: string[] };
   fileWriter: (path: string) => { program: string; args: string[] };
 }
@@ -113,6 +115,38 @@ test("the Windows file writer decodes base64 stdin into the file, creating dirs"
   assert.ok(command.includes("[Console]::In.ReadToEnd()"));
   assert.ok(command.includes("WriteAllBytes"));
   assert.ok(command.includes("CreateDirectory"));
+});
+
+test("the Windows trace log lives in Temp and appends via base64 stdin", () => {
+  const profile = platformProfile(WIN);
+  assert.equal(
+    profile.tracePath("C:\\Users\\t\\AppData\\Local", "opencode-dictation-trace.log"),
+    "C:\\Users\\t\\AppData\\Local\\Temp\\opencode-dictation-trace.log",
+  );
+  const log = "C:\\Users\\t\\AppData\\Local\\Temp\\opencode-dictation-trace.log";
+  const writer = profile.traceWriter(log);
+  assert.equal(writer.program, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  const command = writer.args.join(" ");
+  // Append, never truncate: the file spans the process lifetime.
+  assert.ok(command.includes("AppendAllText"));
+  assert.ok(command.includes("FromBase64String"));
+  assert.ok(command.includes("[Console]::In.ReadToEnd()"));
+  assert.ok(command.includes("CreateDirectory"));
+  assert.ok(command.includes(log));
+});
+
+test("the macOS trace log is home-relative Caches and appends with base64 -D", () => {
+  const profile = platformProfile(MAC);
+  assert.equal(
+    profile.tracePath("/Users/t", "opencode-dictation-trace.log"),
+    "/Users/t/Library/Caches/opencode-dictation-trace.log",
+  );
+  const writer = profile.traceWriter("/Users/t/Library/Caches/opencode-dictation-trace.log");
+  assert.equal(writer.program, "/bin/sh");
+  const command = writer.args.join(" ");
+  assert.ok(command.includes("base64 -D"));
+  assert.ok(command.includes(">>"));
+  assert.ok(command.includes("mkdir -p"));
 });
 
 test("the macOS profile mirrors the same shape with POSIX paths", () => {

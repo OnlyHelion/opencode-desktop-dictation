@@ -57,6 +57,22 @@ function setup(ctx) {
   // half follows it live (it survives window close and hot reload).
   const engine = Contracts.Use(`${ctx.id}.transcribe`);
 
+  // The diagnostic breadcrumbs (#48): the window half has no Process
+  // service, so its points ride the app half's trace contract to the one log
+  // file. Fire-and-forget and fully wrapped - a dead trace contract drops
+  // lines, never dictation.
+  const traceHandle = Contracts.Use(`${ctx.id}.trace`);
+  function tracePoint(text) {
+    try {
+      const api = traceHandle.Get();
+      if (api !== null && api !== undefined && typeof api.write === "function") {
+        void Promise.resolve(api.write(text)).catch(() => {});
+      }
+    } catch {
+      // Tracing never breaks dictation.
+    }
+  }
+
   // Session state. The old gui.tsx kept the same shape in its setup closure.
   /** @type {"idle" | "recording" | "transcribing"} */
   let phase = "idle";
@@ -68,6 +84,8 @@ function setup(ctx) {
   let busy = false; // the old toggle's guard: ignore presses mid-flight
   let lastSecond = -1; // the displayed values, for redraw-only-on-change
   let lastHeard = null;
+  let tickCount = 0; // meter ticks this session (trace: how long it really ran)
+  let firstLevelDone = false; // the trace reports the first Level fire only
 
   const changed = ctx.CreateSignal();
   const statusPill = ctx.AddComposerPill({
@@ -99,6 +117,7 @@ function setup(ctx) {
     stopTick();
     timer = setInterval(() => {
       if (phase !== "recording" || capture === null) return;
+      tickCount++;
       // The host stopped the capture itself (the maxSeconds cap) or reaped
       // it: finish with what we have.
       if (!capture.Recording()) {
@@ -125,8 +144,10 @@ function setup(ctx) {
 
   async function start() {
     if (phase !== "idle") return;
+    tracePoint("window start begin");
     // Fail fast on a dead engine rather than recording into a dead end.
     if (engineApi() === null) {
+      tracePoint("window start end handle=false reason=engine-unavailable");
       Toast.Error("Dictation error", ENGINE_UNAVAILABLE);
       return;
     }
@@ -139,10 +160,12 @@ function setup(ctx) {
         maxSeconds: wav.MAX_SECONDS,
       });
     } catch (err) {
+      tracePoint(`window start end handle=false reason=throw message=${errorMessage(err)}`);
       Toast.Error("Dictation error", errorMessage(err));
       return;
     }
     if (handle === null || handle === undefined) {
+      tracePoint("window start end handle=false reason=mic-unavailable");
       Toast.Error(
         "Dictation error",
         "The microphone is unavailable. Check the input device and the microphone permission, then try again.",
@@ -156,20 +179,30 @@ function setup(ctx) {
     levels = [];
     lastSecond = -1;
     lastHeard = null;
+    tickCount = 0;
+    firstLevelDone = false;
     // The live meter: the handle's Level signal, throttled by the host for
     // VU meters. The heard gate is the same threshold the trim uses.
     handle.Level.Connect((level) => {
       if (phase !== "recording") return;
+      if (!firstLevelDone) {
+        firstLevelDone = true;
+        // The trace's window into the host buffer's amplitude scale: the raw
+        // level the host reports before our levelling ever sees it.
+        tracePoint(`window level first=${typeof level === "number" ? level.toFixed(4) : "?"}`);
+      }
       levels = [...levels.slice(-(METER_CELLS - 1)), level];
       if (level > SOUND_LEVEL) lastSoundAt = System.Now();
       redraw();
     });
     startTick();
     redraw();
+    tracePoint("window start end handle=true");
   }
 
   async function finish() {
     if (phase !== "recording" || capture === null) return;
+    tracePoint(`window stop begin ticks=${tickCount}`);
     const handle = capture;
     capture = null;
     stopTick();
@@ -180,16 +213,23 @@ function setup(ctx) {
     let bytes;
     try {
       bytes = await handle.StopAsync();
+      tracePoint(`window stop done bytes=${bytes.length}`);
     } catch (err) {
       phase = "idle";
       redraw();
-      Toast.Error("Dictation error", errorMessage(err));
+      const message = errorMessage(err);
+      tracePoint(`window stop error message=${message}`);
+      tracePoint("window deliver begin");
+      tracePoint(`window deliver end branch=error message=${message}`);
+      Toast.Error("Dictation error", message);
       return;
     }
     const api = engineApi();
     if (api === null) {
       phase = "idle";
       redraw();
+      tracePoint("window deliver begin");
+      tracePoint("window deliver end branch=error message=engine-unavailable");
       Toast.Error("Dictation error", ENGINE_UNAVAILABLE);
       return;
     }
@@ -197,7 +237,12 @@ function setup(ctx) {
     try {
       // The buffer crosses the Contracts boundary as base64: plain data,
       // encoded in chunks with yields between (the host's 250 ms guard).
-      const wavB64 = await chunked.encodeBase64(bytes);
+      const encodeStats = {};
+      const wavB64 = await chunked.encodeBase64(bytes, undefined, encodeStats);
+      tracePoint(
+        `window encode chunks=${encodeStats.chunks ?? 0} yields=${encodeStats.yields ?? 0} bytes=${bytes.length}`,
+      );
+      tracePoint("window contract begin");
       result = await api.transcribe(wavB64);
     } catch (err) {
       // A throw across the boundary still carries a readable message.
@@ -205,18 +250,22 @@ function setup(ctx) {
     }
     phase = "idle";
     redraw();
+    tracePoint("window deliver begin");
     if (result === null || result === undefined || result.ok === false) {
-      Toast.Error(
-        "Dictation error",
+      const message =
         result !== null && result !== undefined && typeof result.message === "string"
           ? result.message
-          : "The engine returned no result",
-      );
+          : "The engine returned no result";
+      tracePoint(`window contract end ok=false message=${message}`);
+      tracePoint(`window deliver end branch=error message=${message}`);
+      Toast.Error("Dictation error", message);
       return;
     }
+    tracePoint(`window contract end ok=true text=${result.text.length}`);
     if (!result.text) {
       // Nothing to transcribe: the trim found no sample above the sound gate,
       // or the recording was too short for the engine. The old no-speech toast.
+      tracePoint("window deliver end branch=no-speech");
       Toast.Info("No speech detected");
       return;
     }
@@ -225,10 +274,12 @@ function setup(ctx) {
     if (!Composer.Active()) {
       // No composer to aim at: the words are recoverable, never lost.
       // (#50 owns the full delivery tree.)
+      tracePoint("window deliver end branch=clipboard");
       System.CopyText(result.text);
       Toast.Info("Transcript copied to clipboard", "No composer was open to insert into.");
       return;
     }
+    tracePoint("window deliver end branch=insert");
     Composer.InsertText(result.text);
     Composer.Focus();
   }

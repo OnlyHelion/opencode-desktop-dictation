@@ -56,17 +56,23 @@ function hostYield() {
 /**
  * Runs `work(from, to)` over [0, length) in slices of `chunk`, awaiting
  * `yieldToHost` between slices (never after the last one: a small recording
- * costs no yields).
+ * costs no yields). With `stats`, counts the slices and the yields - the
+ * trace file reports observed numbers, not computed ones.
  * @param {number} length
  * @param {number} chunk
  * @param {() => Promise} yieldToHost
  * @param {(from: number, to: number) => void} work
+ * @param {{ chunks?: number, yields?: number }} [stats]
  */
-async function eachChunk(length, chunk, yieldToHost, work) {
+async function eachChunk(length, chunk, yieldToHost, work, stats) {
   for (let start = 0; start < length; start += chunk) {
     const end = Math.min(start + chunk, length);
     work(start, end);
-    if (end < length) await yieldToHost();
+    if (stats !== undefined) stats.chunks = (stats.chunks ?? 0) + 1;
+    if (end < length) {
+      await yieldToHost();
+      if (stats !== undefined) stats.yields = (stats.yields ?? 0) + 1;
+    }
   }
 }
 
@@ -75,13 +81,21 @@ async function eachChunk(length, chunk, yieldToHost, work) {
  * never build in one synchronous pass.
  * @param {Uint8Array} bytes
  * @param {() => Promise} [yieldToHost]
+ * @param {{ chunks?: number, yields?: number }} [stats] filled with the
+ *   observed slice and yield counts
  * @returns {Promise<string>}
  */
-async function encodeBase64(bytes, yieldToHost = hostYield) {
+async function encodeBase64(bytes, yieldToHost = hostYield, stats) {
   const parts = [];
-  await eachChunk(bytes.length, BASE64_CHUNK, yieldToHost, (from, to) => {
-    parts.push(base64.encode(bytes.subarray(from, to)));
-  });
+  await eachChunk(
+    bytes.length,
+    BASE64_CHUNK,
+    yieldToHost,
+    (from, to) => {
+      parts.push(base64.encode(bytes.subarray(from, to)));
+    },
+    stats,
+  );
   return parts.join("");
 }
 
@@ -117,21 +131,44 @@ async function decodeBase64(text, yieldToHost = hostYield) {
  * recording that ends in minutes of silence - scans all of it).
  * @param {Uint8Array} hostWav RIFF/WAVE bytes from Audio.StartCaptureAsync
  * @param {() => Promise} [yieldToHost]
+ * @param {{ samples?: number, peak?: number, rms?: number, postPeak?: number,
+ *   gainMin?: number, gainMax?: number, kept?: number, reason?: string }} [stats]
+ *   pipeline measurements for the trace file, filled stage by stage (the raw
+ *   peak/RMS accumulate inside the decode slices - no extra pass, no new
+ *   synchronous stretch)
  * @returns {Promise<{ wav: Uint8Array } | undefined>} the canonical WAV to
  *   decode, or undefined when there is no speech to transcribe
  */
-async function prepareAsync(hostWav, yieldToHost = hostYield) {
+async function prepareAsync(hostWav, yieldToHost = hostYield, stats) {
   const header = wav.parseWav(hostWav);
   if (header.sampleCount > wav.MAX_SECONDS * wav.SAMPLE_RATE) {
     throw new Error(`Recording too long (max ${wav.MAX_SECONDS / 60} min)`);
   }
-  if (header.sampleCount < preprocess.MIN_DECODABLE_SAMPLES) return undefined;
+  if (header.sampleCount < preprocess.MIN_DECODABLE_SAMPLES) {
+    if (stats !== undefined) {
+      stats.samples = header.sampleCount;
+      stats.reason = "too-short-input";
+    }
+    return undefined;
+  }
   const count = header.sampleCount;
 
   const samples = new Float32Array(count);
+  let rawPeak = 0;
+  let sumSq = 0;
   await eachChunk(count, SAMPLE_CHUNK, yieldToHost, (from, to) => {
     wav.pcmInto(hostWav, header.dataOffset, from, to, samples);
+    for (let i = from; i < to; i++) {
+      const value = Math.abs(samples[i]);
+      if (value > rawPeak) rawPeak = value;
+      sumSq += value * value;
+    }
   });
+  if (stats !== undefined) {
+    stats.samples = count;
+    stats.peak = rawPeak;
+    stats.rms = Math.sqrt(sumSq / count);
+  }
 
   const blocks = Math.ceil(count / level.BLOCK);
   const allowed = new Float64Array(blocks);
@@ -141,9 +178,25 @@ async function prepareAsync(hostWav, yieldToHost = hostYield) {
   const gains = level.smoothGains(allowed);
 
   const levelled = new Float32Array(count);
+  let postPeak = 0;
   await eachChunk(count, SAMPLE_CHUNK, yieldToHost, (from, to) => {
     level.levelRangeInto(samples, from, to, gains, levelled);
+    for (let i = from; i < to; i++) {
+      const value = Math.abs(levelled[i]);
+      if (value > postPeak) postPeak = value;
+    }
   });
+  if (stats !== undefined) {
+    let gainMin = Infinity;
+    let gainMax = -Infinity;
+    for (let b = 0; b < gains.length; b++) {
+      if (gains[b] < gainMin) gainMin = gains[b];
+      if (gains[b] > gainMax) gainMax = gains[b];
+    }
+    stats.postPeak = postPeak;
+    stats.gainMin = gainMin;
+    stats.gainMax = gainMax;
+  }
 
   // The trim scan, backwards in slices: the first loud sample found IS the
   // last one overall (the scan goes from the end towards the start).
@@ -155,9 +208,22 @@ async function prepareAsync(hostWav, yieldToHost = hostYield) {
     end = from;
     if (end > 0 && lastLoud < 0) await yieldToHost();
   }
-  if (lastLoud < 0) return undefined;
+  if (lastLoud < 0) {
+    if (stats !== undefined) {
+      stats.kept = 0;
+      stats.reason = "no-sound";
+    }
+    return undefined;
+  }
   const trimmed = levelled.slice(0, Math.min(lastLoud + 1 + preprocess.PAD_SAMPLES, count));
-  if (trimmed.length < preprocess.MIN_DECODABLE_SAMPLES) return undefined;
+  if (trimmed.length < preprocess.MIN_DECODABLE_SAMPLES) {
+    if (stats !== undefined) {
+      stats.kept = trimmed.length;
+      stats.reason = "too-short-trimmed";
+    }
+    return undefined;
+  }
+  if (stats !== undefined) stats.kept = trimmed.length;
 
   const out = new Uint8Array(44 + trimmed.length * 2);
   out.set(wav.wavHeader(trimmed.length), 0);
