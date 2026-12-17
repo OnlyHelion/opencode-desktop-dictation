@@ -153,3 +153,33 @@ test("the package's gui-experimental export resolves to the manifest", () => {
   // Publishing carries the folder through `files`.
   assert.ok(packageJson.files?.includes("gui"), "files must publish the gui folder");
 });
+
+test("the package carries no legacy bundle toolchain", () => {
+  // The source loads directly; there is nothing to build, so the build
+  // script and its dependencies stay retired.
+  assert.ok(packageJson.scripts?.bundle === undefined, "the bundle script is retired");
+  const devDeps = packageJson.devDependencies ?? {};
+  for (const dep of ["vite", "vite-plugin-solid", "solid-js"]) {
+    assert.ok(devDeps[dep] === undefined, `${dep} is retired`);
+  }
+  assert.ok(!packageJson.files?.includes("dist"), "dist is not published");
+});
+
+test("the repo carries no committed bundle", () => {
+  assert.ok(!fs.existsSync(new URL("dist/", repoRoot)), "dist/ is retired");
+});
+
+test("the pre-commit hook and CI no longer build or check the bundle", () => {
+  // Exact strings of the retired steps (no shell/YAML parsing needed): the
+  // hook must not run the bundle at all, and CI must keep neither the bundle
+  // step nor the dist-staleness diff. ("model bundle" comments in CI refer to
+  // the sherpa model files, so CI is checked for the npm script, not the word.)
+  const hook = fs.readFileSync(new URL(".githooks/pre-commit", repoRoot), "utf8");
+  assert.ok(
+    !hook.includes("bundle") && !hook.includes("dist"),
+    "the hook drops bundle + dist steps",
+  );
+  const ci = fs.readFileSync(new URL(".github/workflows/ci.yml", repoRoot), "utf8");
+  assert.ok(!ci.includes("npm run bundle"), "CI drops the bundle step");
+  assert.ok(!ci.includes("dist/"), "CI drops the dist-staleness check");
+});

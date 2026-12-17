@@ -30,11 +30,10 @@
   "scripts": {
     "typecheck": "tsc --noEmit && tsc -p gui --noEmit",
     "test": "node --test",
-    "lint": "oxlint --ignore-pattern dist .",
+    "lint": "oxlint .",
     "fmt": "oxfmt --check .",
     "fmt:fix": "oxfmt --write .",
-    "check": "npm run lint && npm run fmt && npm run typecheck",
-    "bundle": "vite build"
+    "check": "npm run lint && npm run fmt && npm run typecheck"
   },
   "devDependencies": {
     "@opencode/plugin": "^2.6.1",
@@ -42,9 +41,6 @@
     "effect": "4.0.6",
     "oxfmt": "0.79.0",
     "oxlint": "1.65.0",
-    "solid-js": "^1.9.0",
-    "typescript": "^5.9.3",
-    "vite": "^7.3.7",
-    "vite-plugin-solid": "^2.11.15"
+    "typescript": "^5.9.3"
   }
 }
