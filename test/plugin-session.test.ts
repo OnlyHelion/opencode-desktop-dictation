@@ -355,3 +355,432 @@ test("garbage input is a readable failure, never a crash", async () => {
   assert.equal(typeof result.message, "string");
   assert.ok(result.message.length > 0);
 });
+
+// ---------------------------------------------------------------------------
+// The window half: the dictation session lifecycle against a fake host.
+// ---------------------------------------------------------------------------
+
+interface FakeCapture {
+  startCalls: unknown[];
+  result: unknown;
+  throwOnStart?: Error;
+  stopCount: () => number;
+  isCancelled: () => boolean;
+  setRecording: (recording: boolean) => void;
+  level: ReturnType<typeof fakeSignal<number>>;
+  handle: Record<string, unknown>;
+}
+
+function fakeCapture(wavBytes: Uint8Array): FakeCapture {
+  const level = fakeSignal<number>();
+  let recording = true;
+  let cancelled = false;
+  let stops = 0;
+  const handle: Record<string, unknown> = {
+    StopAsync: async () => {
+      stops++;
+      return wavBytes;
+    },
+    Cancel: () => {
+      cancelled = true;
+      recording = false;
+    },
+    Recording: () => recording,
+    Level: level,
+  };
+  return {
+    startCalls: [],
+    // The default capture result is the handle itself; the unavailable-mic
+    // test overrides it with null.
+    result: handle,
+    stopCount: () => stops,
+    isCancelled: () => cancelled,
+    setRecording: (value: boolean) => {
+      recording = value;
+    },
+    level,
+    handle,
+  };
+}
+
+interface FakeClock {
+  now: () => number;
+  globals: Record<string, unknown>;
+  tick: (ms: number) => void;
+  intervals: { id: number; ms: number; alive: boolean }[];
+}
+
+function fakeClock(): FakeClock {
+  let now = 1_000_000;
+  const intervals: { id: number; ms: number; cb: () => void; alive: boolean }[] = [];
+  let nextId = 1;
+  return {
+    now: () => now,
+    globals: {
+      setInterval: (cb: () => void, ms: number) => {
+        const id = nextId++;
+        intervals.push({ id, ms, cb, alive: true });
+        return id;
+      },
+      clearInterval: (id: number) => {
+        const found = intervals.find((it) => it.id === id);
+        if (found) found.alive = false;
+      },
+    },
+    tick: (ms: number) => {
+      now += ms;
+      for (const it of intervals) {
+        if (!it.alive) continue;
+        const times = Math.max(1, Math.floor(ms / it.ms));
+        for (let k = 0; k < times; k++) it.cb();
+      }
+    },
+    intervals,
+  };
+}
+
+interface ComposerState {
+  active: boolean;
+  insertText: string[];
+  setText: string[];
+  focus: number;
+}
+
+interface ToastState {
+  infos: [string, string | undefined][];
+  errors: [string, string | undefined][];
+}
+
+// The contribution shapes the window half registers (CommandSpec /
+// ComposerPillSpec, the fields the tests read).
+interface RegisteredCommand {
+  id: string;
+  title?: string;
+  description?: string;
+  bind?: string;
+  editable?: boolean;
+  hidden?: boolean;
+  run: (...args: unknown[]) => unknown;
+}
+
+interface RegisteredPill {
+  id: string;
+  show?: (props: unknown) => unknown;
+  run?: (props: unknown) => void;
+}
+
+interface WindowHarness {
+  commands: RegisteredCommand[];
+  pills: RegisteredPill[];
+  audio: FakeCapture;
+  clock: FakeClock;
+  composer: ComposerState;
+  toast: ToastState;
+  copied: string[];
+  contractsUsed: string[];
+  command: (id: string) => RegisteredCommand;
+  statusPill: RegisteredPill;
+  show: () => unknown;
+  setEngineApi: (api: unknown) => void;
+}
+
+function runWindowHalf(capture: FakeCapture, clock: FakeClock, engineApi: unknown): WindowHarness {
+  const { captured, library } = fakePluginLibrary();
+  loadHalf("init.js", { "@opencode/plugin": library }, clock.globals);
+  const commands: RegisteredCommand[] = [];
+  const pills: RegisteredPill[] = [];
+  const composer: ComposerState = { active: true, insertText: [], setText: [], focus: 0 };
+  const toast: ToastState = { infos: [], errors: [] };
+  const copied: string[] = [];
+  const contractsUsed: string[] = [];
+  let api = engineApi;
+  const ctx = {
+    id: "opencode-desktop-dictation",
+    half: "window",
+    contract: "1.21",
+    options: {},
+    CreateSignal: () => fakeSignal(),
+    GetService: (name: string) => {
+      switch (name) {
+        case "Audio":
+          return {
+            StartCaptureAsync: async (opts: unknown) => {
+              capture.startCalls.push(opts);
+              if (capture.throwOnStart !== undefined) throw capture.throwOnStart;
+              return capture.result;
+            },
+          };
+        case "Composer":
+          return {
+            Active: () => composer.active,
+            InsertText: (text: string) => composer.insertText.push(text),
+            SetText: (text: string) => composer.setText.push(text),
+            Focus: () => composer.focus++,
+          };
+        case "Toast":
+          return {
+            Info: (title: string, description?: string) => toast.infos.push([title, description]),
+            Error: (title: string, description?: string) => toast.errors.push([title, description]),
+          };
+        case "Contracts":
+          return {
+            Use: (id: string) => {
+              contractsUsed.push(id);
+              return {
+                State: () => "active",
+                Get: () => api,
+                Generation: () => 1,
+                Changed: fakeSignal(),
+              };
+            },
+          };
+        case "System":
+          return {
+            Now: () => clock.now(),
+            CopyText: (text: string) => copied.push(text),
+            RandomId: () => "uuid-1",
+          };
+        default:
+          throw new Error(`unexpected service: ${name}`);
+      }
+    },
+    AddCommand: (spec: RegisteredCommand) => {
+      commands.push(spec);
+      return { Withdraw: () => {}, Refresh: () => {} };
+    },
+    AddComposerPill: (spec: RegisteredPill) => {
+      pills.push(spec);
+      return { Withdraw: () => {}, Refresh: () => {} };
+    },
+    Disposing: fakeSignal(),
+  };
+  captured.window?.(ctx);
+  const command = (id: string) => {
+    const found = commands.find((spec) => spec.id === id);
+    assert.ok(found, `command ${id} must be registered`);
+    return found;
+  };
+  const statusPill = pills.find((pill) => pill.id === "status");
+  assert.ok(statusPill, "the status pill must be registered");
+  return {
+    commands,
+    pills,
+    audio: capture,
+    clock,
+    composer,
+    toast,
+    copied,
+    contractsUsed,
+    command,
+    statusPill,
+    show: () => statusPill.show?.({ sessionId: "s1", directory: "K:/" }) ?? null,
+    setEngineApi: (next: unknown) => {
+      api = next;
+    },
+  };
+}
+
+const SPEECH = new Uint8Array([1, 2, 3, 4]); // stand-in host capture bytes
+
+function recordingHarness(text = "hello world") {
+  const capture = fakeCapture(SPEECH);
+  const clock = fakeClock();
+  const api: TranscribeApi = { transcribe: async () => ({ ok: true as const, text }) };
+  const harness = runWindowHalf(capture, clock, api);
+  return { harness, capture, clock, api };
+}
+
+test("the window half registers the record, stop and cancel commands and the status pill", () => {
+  const { harness } = recordingHarness();
+  assert.equal(harness.commands.length, 3);
+  const record = harness.command("record");
+  assert.equal(record.bind, "mod+d");
+  // Enter-stop and Escape-cancel fire while the composer has focus, stay out
+  // of the palette, and decline the key when no session is active.
+  for (const id of ["stop", "cancel"]) {
+    const spec = harness.command(id);
+    assert.equal(spec.editable, true, `${id} must be editable`);
+    assert.equal(spec.hidden, true, `${id} stays out of the palette`);
+  }
+  assert.equal(harness.command("stop").bind, "enter");
+  assert.equal(harness.command("cancel").bind, "escape");
+  assert.equal(harness.pills.length, 1);
+  assert.equal(harness.statusPill.id, "status");
+  assert.equal(typeof harness.statusPill.run, "function");
+  assert.deepEqual(harness.contractsUsed, ["opencode-desktop-dictation.transcribe"]);
+});
+
+test("mod+d starts a 16 kHz mono capture and the pill shows Listening", async () => {
+  const { harness, capture } = recordingHarness();
+  await harness.command("record").run();
+  // The opts object comes from the gui realm; spread it into this realm for
+  // the strict comparison.
+  assert.deepEqual(
+    capture.startCalls.map((opts) => ({ ...(opts as Record<string, unknown>) })),
+    [{ sampleRate: 16000, channels: 1, format: "wav", maxSeconds: 300 }],
+  );
+  const view = harness.show() as { label: string } | null;
+  assert.ok(view, "the pill shows while recording");
+  assert.ok(view.label.startsWith("Listening 0:00"), view.label);
+});
+
+test("mod+d again stops, transcribes, and inserts the transcript once at the caret", async () => {
+  const { harness, capture, api } = recordingHarness("dictation works");
+  const calls: string[] = [];
+  api.transcribe = async (wavB64: string) => {
+    calls.push(wavB64);
+    return { ok: true as const, text: "dictation works" };
+  };
+  await harness.command("record").run(); // start
+  await harness.command("record").run(); // stop
+  assert.equal(capture.stopCount(), 1);
+  assert.deepEqual(calls, [base64.encode(SPEECH)], "the captured buffer crosses as base64");
+  assert.deepEqual(harness.composer.insertText, ["dictation works"]);
+  assert.deepEqual(harness.composer.setText, [], "the baseline is never rewritten");
+  assert.equal(harness.composer.focus, 1, "focus returns to the composer");
+  assert.equal(harness.show(), null, "the pill hides when idle");
+});
+
+test("Enter and Escape decline while idle, so the composer keeps them", () => {
+  const { harness } = recordingHarness();
+  assert.equal(harness.command("stop").run(), false);
+  assert.equal(harness.command("cancel").run(), false);
+});
+
+test("Escape cancels mid-recording: the capture is discarded, the composer untouched", async () => {
+  const { harness, capture } = recordingHarness();
+  await harness.command("record").run();
+  harness.command("cancel").run();
+  assert.ok(capture.isCancelled(), "the capture must be cancelled, not stopped");
+  assert.equal(capture.stopCount(), 0);
+  assert.deepEqual(harness.composer.insertText, []);
+  assert.deepEqual(harness.toast.infos, []);
+  assert.deepEqual(harness.toast.errors, []);
+  assert.equal(harness.show(), null);
+});
+
+test("the pill click stops the recording (the pointer path)", async () => {
+  const { harness, capture } = recordingHarness();
+  await harness.command("record").run();
+  harness.statusPill.run?.({ sessionId: "s1", directory: "K:/" });
+  await flush();
+  assert.equal(capture.stopCount(), 1);
+});
+
+test("Enter is held during the final pass: it neither sends nor re-stops", async () => {
+  const { harness, capture } = recordingHarness();
+  let release: ((value: { ok: true; text: string }) => void) | undefined;
+  harness.setEngineApi({
+    transcribe: () =>
+      new Promise<{ ok: true; text: string }>((resolve) => {
+        release = resolve;
+      }),
+  });
+  await harness.command("record").run(); // start
+  const stopping = harness.command("record").run(); // stop -> transcribing, pending
+  // finish() suspends at StopAsync first; let the microtasks run so the
+  // transcribe call (and the release assignment above) has happened.
+  await flush();
+  // While decoding: Enter is swallowed (the send must not beat the transcript)
+  // and Escape belongs to the host again; the capture is not re-stopped.
+  assert.notEqual(harness.command("stop").run(), false);
+  assert.equal(harness.command("cancel").run(), false);
+  assert.equal(capture.stopCount(), 1);
+  release?.({ ok: true, text: "late" });
+  await stopping;
+  await flush();
+  assert.deepEqual(harness.composer.insertText, ["late"]);
+});
+
+test("a missing engine is a readable toast, and no capture starts", async () => {
+  const capture = fakeCapture(SPEECH);
+  const harness = runWindowHalf(capture, fakeClock(), null);
+  await harness.command("record").run();
+  assert.equal(capture.startCalls.length, 0, "no capture with no engine");
+  assert.equal(harness.toast.errors.length, 1);
+  assert.equal(harness.toast.errors[0][0], "Dictation error");
+  assert.ok((harness.toast.errors[0][1] ?? "").length > 0);
+});
+
+test("an engine failure toasts its message and leaves the composer alone", async () => {
+  const { harness } = recordingHarness();
+  harness.setEngineApi({
+    transcribe: async () => ({ ok: false as const, message: "engine exploded" }),
+  });
+  await harness.command("record").run();
+  await harness.command("record").run();
+  assert.deepEqual(harness.toast.errors, [["Dictation error", "engine exploded"]]);
+  assert.deepEqual(harness.composer.insertText, []);
+  assert.equal(harness.show(), null, "the session ends on failure");
+});
+
+test("an empty transcript is the no-speech notice, nothing is inserted", async () => {
+  const { harness } = recordingHarness("");
+  await harness.command("record").run();
+  await harness.command("record").run();
+  assert.deepEqual(harness.toast.infos, [["No speech detected", undefined]]);
+  assert.deepEqual(harness.composer.insertText, []);
+});
+
+test("a closed composer gets the clipboard fallback, never a silent loss", async () => {
+  const { harness } = recordingHarness("orphan words");
+  harness.composer.active = false;
+  await harness.command("record").run();
+  await harness.command("record").run();
+  assert.deepEqual(harness.copied, ["orphan words"]);
+  assert.deepEqual(harness.composer.insertText, []);
+  assert.ok(harness.toast.infos.some(([title]) => title === "Transcript copied to clipboard"));
+});
+
+test("the host auto-stop (Recording false) finishes the session", async () => {
+  const { harness, capture } = recordingHarness("five minutes up");
+  await harness.command("record").run();
+  capture.setRecording(false);
+  harness.clock.tick(1000);
+  await flush();
+  assert.equal(capture.stopCount(), 1, "the session must finish on the host's auto-stop");
+  assert.deepEqual(harness.composer.insertText, ["five minutes up"]);
+});
+
+test("the pill tracks elapsed time, the level meter and the heard state", async () => {
+  const { harness, capture } = recordingHarness();
+  await harness.command("record").run();
+  harness.clock.tick(5000);
+  capture.level.Fire(0.5);
+  capture.level.Fire(0.5);
+  let view = harness.show() as { label: string; tone: string } | null;
+  assert.ok(view);
+  assert.ok(view.label.startsWith("Listening 0:05"), view.label);
+  assert.ok(view.label.includes("▅▅"), `the meter rides the label: ${view.label}`);
+  assert.equal(view.tone, "success", "a recent level above SOUND_LEVEL is heard");
+  // Two seconds of silence later the heard state decays, the elapsed grows.
+  harness.clock.tick(2000);
+  view = harness.show() as { label: string; tone: string } | null;
+  assert.ok(view);
+  assert.ok(view.label.startsWith("Listening 0:07"), view.label);
+  assert.equal(view.tone, "warning");
+});
+
+test("an unavailable microphone is a readable toast, not a crash", async () => {
+  const capture = fakeCapture(SPEECH);
+  capture.result = null;
+  const harness = runWindowHalf(capture, fakeClock(), {
+    transcribe: async () => ({ ok: true as const, text: "x" }),
+  });
+  await harness.command("record").run();
+  assert.equal(harness.toast.errors.length, 1);
+  assert.ok((harness.toast.errors[0][1] ?? "").toLowerCase().includes("microphone"));
+  assert.equal(harness.show(), null);
+});
+
+test("a throwing capture start toasts its message", async () => {
+  const capture = fakeCapture(SPEECH);
+  capture.throwOnStart = new Error("mic denied");
+  const harness = runWindowHalf(capture, fakeClock(), {
+    transcribe: async () => ({ ok: true as const, text: "x" }),
+  });
+  await harness.command("record").run();
+  assert.equal(harness.toast.errors.length, 1);
+  assert.ok(harness.toast.errors[0][1]?.includes("mic denied"));
+  assert.equal(harness.show(), null);
+});

@@ -50,11 +50,11 @@ function meterText(levels) {
 /**
  * The pill view for one phase. null hides the pill (no session): the old pill
  * showed nothing while idle, and the host draws nothing for null.
- * @param {"recording" | "transcribing" | undefined} phase
+ * @param {"idle" | "recording" | "transcribing"} phase
  * @param {number} elapsedMs
  * @param {number[]} levels recent level samples, oldest first
  * @param {boolean} heard whether the mic heard sound in the last HEARD_MS
- * @returns {{ label: string, tone?: string, title?: string } | null}
+ * @returns {{ label: string, tone?: Tone, title?: string } | null}
  */
 function statusView(phase, elapsedMs, levels, heard) {
   if (phase === "transcribing") return { label: "Transcribing…" };
