@@ -20,7 +20,9 @@
 //   can mangle it); fileWriter decodes base64 stdin into the file and creates
 //   its directory. Programs are absolute: Desktop's PATH is minimal.
 //
-// Pure module, seam-1 tested in test/gui-profile.test.ts.
+// Pure module, seam-1 tested in test/gui-profile.test.ts. The trace log's
+// path and append shape (gui/trace.js's disk breadcrumbs) live here too:
+// they are platform facts like every other command shape.
 
 const POWERSHELL_DIR = ["System32", "WindowsPowerShell", "v1.0", "powershell.exe"];
 
@@ -81,6 +83,16 @@ function platformProfile(inputs) {
         program: "/bin/sh",
         args: ["-c", 'echo "$HOME"; sysctl -n hw.physicalcpu; sysctl -n hw.logicalcpu'],
       },
+      // The diagnostic trace log (gui/trace.js): home-relative scratch dir,
+      // appended through base64 stdin (the tracer's lines are UTF-8 text).
+      tracePath: (assetRoot, fileName) => join(assetRoot, "Library", "Caches", fileName),
+      traceWriter: (path) => ({
+        program: "/bin/sh",
+        args: [
+          "-c",
+          `umask 077; mkdir -p "$(dirname '${escapeShell(path)}')" && base64 -D >> '${escapeShell(path)}'`,
+        ],
+      }),
       fileReader: (path) => ({
         program: "/bin/sh",
         args: ["-c", `base64 < '${escapeShell(path)}'`],
@@ -132,6 +144,21 @@ function platformProfile(inputs) {
           "Write-Output ((Get-CimInstance Win32_Processor | Measure-Object NumberOfLogicalProcessors -Sum).Sum)",
       ],
     },
+    // The diagnostic trace log (gui/trace.js): <localAppData>\Temp, appended
+    // through base64 stdin as UTF-8 text (ASCII-safe across the boundary).
+    tracePath: (assetRoot, fileName) => join(assetRoot, "Temp", fileName),
+    traceWriter: (path) => ({
+      program: powershell,
+      args: [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        `$p='${escapePowerShell(path)}'; ` +
+          "[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($p)); " +
+          "[IO.File]::AppendAllText($p, [Text.Encoding]::UTF8.GetString(" +
+          "[Convert]::FromBase64String([Console]::In.ReadToEnd())))",
+      ],
+    }),
     fileReader: (path) => ({
       program: powershell,
       args: [

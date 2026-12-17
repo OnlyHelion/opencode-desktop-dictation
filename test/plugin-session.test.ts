@@ -171,11 +171,12 @@ interface TranscribeApi {
 interface AppHarness {
   ctx: Record<string, unknown>;
   process: FakeProcess;
+  provisions: { id: string; value: unknown }[];
   provided: { id: string; value: TranscribeApi };
 }
 
 function fakeAppContext(process: FakeProcess, platform = "windows") {
-  let provided: { id: string; value: TranscribeApi } | null = null;
+  const provisions: { id: string; value: unknown }[] = [];
   const ctx = {
     id: "opencode-desktop-dictation",
     half: "app",
@@ -185,8 +186,8 @@ function fakeAppContext(process: FakeProcess, platform = "windows") {
     GetService: (name: string) => {
       if (name === "Contracts") {
         return {
-          Provide: (id: string, value: TranscribeApi) => {
-            provided = { id, value };
+          Provide: (id: string, value: unknown) => {
+            provisions.push({ id, value });
             return { Withdraw: () => {}, Refresh: () => {} };
           },
         };
@@ -204,7 +205,11 @@ function fakeAppContext(process: FakeProcess, platform = "windows") {
   return {
     ctx,
     process,
-    getProvided: () => provided,
+    provisions,
+    getProvided: () =>
+      provisions.find((p) => p.id === "opencode-desktop-dictation.transcribe") as
+        | { id: string; value: TranscribeApi }
+        | undefined,
   };
 }
 
@@ -215,11 +220,11 @@ function runAppHalf(
 ): AppHarness {
   const { captured, library } = fakePluginLibrary();
   loadHalf("app.js", { "@opencode/plugin": library }, globals);
-  const { ctx, process: fake, getProvided } = fakeAppContext(process, platform);
+  const { ctx, process: fake, provisions, getProvided } = fakeAppContext(process, platform);
   captured.app?.(ctx);
   const provided = getProvided();
   assert.ok(provided, "the app half must Provide the contract");
-  return { ctx, process: fake, provided };
+  return { ctx, process: fake, provisions, provided };
 }
 
 test("the app half provides the transcription contract under the plugin id", () => {
@@ -283,10 +288,14 @@ test("the host facts, the tokens read and the hint files are cached per process"
   const harness = runAppHalf(process);
   const speech = base64.encode(hostWav(Array.from({ length: 16000 }, () => 0.5)));
   await harness.provided.value.transcribe(speech);
-  const afterFirst = process.calls.length;
+  // The trace log's appends are not dictation spawns; the pin counts the
+  // engine path only (and the tracer's own path query rides at setup).
+  const dictationSpawns = (p: FakeProcess) =>
+    p.calls.filter((call) => !call.args.join(" ").includes("AppendAllText"));
+  const afterFirst = dictationSpawns(process).length;
   await harness.provided.value.transcribe(speech);
   // The second utterance spawns only the recording writer and the engine.
-  assert.equal(process.calls.length - afterFirst, 2);
+  assert.equal(dictationSpawns(process).length - afterFirst, 2);
   assert.equal(process.engineCalls().length, 2);
 });
 
@@ -646,7 +655,12 @@ test("the window half registers the record, stop and cancel commands and the sta
   assert.equal(harness.pills.length, 1);
   assert.equal(harness.statusPill.id, "status");
   assert.equal(typeof harness.statusPill.run, "function");
-  assert.deepEqual(harness.contractsUsed, ["opencode-desktop-dictation.transcribe"]);
+  // The transcription path and the diagnostic trace contract (the window
+  // half forwards its breadcrumbs through the app half).
+  assert.deepEqual(harness.contractsUsed, [
+    "opencode-desktop-dictation.transcribe",
+    "opencode-desktop-dictation.trace",
+  ]);
 });
 
 test("mod+d starts a 16 kHz mono capture and the pill shows Listening", async () => {
@@ -853,4 +867,178 @@ test("the window half encodes a cap-scale capture in chunks with yields", async 
   assert.ok(yields >= 2, `the encode must yield between chunks (saw ${yields})`);
   assert.equal(received, base64.encode(big), "the chunked encode must equal the pure one");
   assert.deepEqual(harness.composer.insertText, ["x"]);
+});
+
+// ---------------------------------------------------------------------------
+// The diagnostic breadcrumbs (#48): one append-only trace file, written
+// through the app half's Process writer; the window half's points ride the
+// trace contract. The fake writer captures every append's stdin and turns it
+// back into lines.
+// ---------------------------------------------------------------------------
+
+const TRACE_LOG = "C:\\Users\\t\\AppData\\Local\\Temp\\opencode-dictation-trace.log";
+
+// Drain the fire-and-forget trace writes: each flush is promise-internal, so
+// a few macrotask rounds settle every pending append.
+async function settleTraces() {
+  for (let i = 0; i < 10; i++) await flush();
+}
+
+// The fake sandbox timer: yields resolve immediately (the counts live in the
+// chunked encode/prepare stats, not here).
+const immediateSetTimeout = (cb: () => void) => {
+  cb();
+  return 0;
+};
+
+function traceLinesOf(process: FakeProcess): string[] {
+  const lines: string[] = [];
+  for (const call of process.calls) {
+    if (!call.args.join(" ").includes("AppendAllText") || call.stdin === undefined) continue;
+    for (const line of utf8.decode(base64.decode(call.stdin)).split("\n")) {
+      if (line !== "") lines.push(line);
+    }
+  }
+  return lines;
+}
+
+// A full wired session: the app half's transcribe AND trace provisions serve
+// the window half (the fake Contracts.Use answers every id with one object).
+function wiredSession(
+  app: AppHarness,
+  capture: FakeCapture,
+): { harness: WindowHarness; write: (text: string) => Promise<void> } {
+  const traceProvision = app.provisions.find((p) => p.id === "opencode-desktop-dictation.trace");
+  assert.ok(traceProvision, "the app half must Provide the trace contract");
+  const write = (traceProvision.value as { write: (text: string) => Promise<void> }).write;
+  const harness = runWindowHalf(
+    capture,
+    fakeClock(),
+    { transcribe: app.provided.value.transcribe, write },
+    { setTimeout: immediateSetTimeout },
+  );
+  return { harness, write };
+}
+
+test("a full session leaves disk breadcrumbs through the app half's writer", async () => {
+  const process = fakeProcess();
+  const app = runAppHalf(process, "windows", { setTimeout: immediateSetTimeout });
+  const capture = fakeCapture(hostWav(Array.from({ length: 16000 }, () => 0.5)));
+  const { harness } = wiredSession(app, capture);
+
+  await harness.command("record").run(); // start
+  capture.level.Fire(0.5); // the first Level fire
+  harness.clock.tick(1000); // four meter ticks at TICK_MS 250
+  await harness.command("record").run(); // stop -> transcribe -> insert
+  await settleTraces();
+
+  assert.deepEqual(harness.composer.insertText, ["hello world"], "the session must complete");
+  // The path comes from the profile + the host facts answer; every point of
+  // the requirement's list is in the file, in order.
+  const appends = process.calls.filter((call) => call.args.join(" ").includes("AppendAllText"));
+  assert.ok(appends.length >= 1, "the trace must have been written");
+  assert.ok(appends[0].args.join(" ").includes(TRACE_LOG), `the trace path must be ${TRACE_LOG}`);
+  const lines = traceLinesOf(process);
+  const has = (fragment: string) =>
+    assert.ok(
+      lines.some((line) => line.includes(fragment)),
+      `missing trace line: ${fragment}`,
+    );
+  has("build trace-v1 platform=windows");
+  has("window start begin");
+  has("window start end handle=true");
+  has("window level first=0.5000");
+  has("window stop begin ticks=4");
+  has("window stop done bytes=32056");
+  has("window encode chunks=1 yields=0");
+  has("window contract begin");
+  has("window contract end ok=true text=11");
+  has("window deliver begin");
+  has("window deliver end branch=insert");
+  has("app transcribe begin input=42744");
+  has("app decode done samples=16000 peak=0.5000 rms=0.5000");
+  has("app level post-peak=0.9000 gain=1.8000-1.8000");
+  has("app trim kept=16000");
+  has("app prepare kind=utterance bytes=32044");
+  has("app hints state=flags=5");
+  has("app engine begin");
+  has("app engine end code=0 stdout=24 stderr=0");
+  has("app contract end ok=true text=11");
+  // Order: the build stamp leads, the deliver point ends the session.
+  assert.ok(lines[0].includes("build trace-v1"), `first line must be the build stamp: ${lines[0]}`);
+  assert.ok(
+    lines[lines.length - 1].includes("window deliver end branch=insert"),
+    `last line must close the session: ${lines[lines.length - 1]}`,
+  );
+});
+
+test("a failing or throwing trace writer never breaks the session", async () => {
+  const fakeSetTimeout = immediateSetTimeout;
+  // A writer that answers ok:false: the failure budget disables tracing.
+  const failing = fakeProcess((call) => {
+    if (call.args.join(" ").includes("AppendAllText")) {
+      return { ok: false, code: 1, stdout: "", stderr: "denied" };
+    }
+    return defaultScript(call);
+  });
+  const app1 = runAppHalf(failing, "windows", { setTimeout: fakeSetTimeout });
+  const { harness: h1 } = wiredSession(
+    app1,
+    fakeCapture(hostWav(Array.from({ length: 16000 }, () => 0.5))),
+  );
+  await h1.command("record").run();
+  await h1.command("record").run();
+  await settleTraces();
+  assert.deepEqual(h1.composer.insertText, ["hello world"], "the session must complete");
+  assert.equal(h1.toast.errors.length, 0, "tracing failures must not toast");
+  const failingAppends = failing.calls.filter((c) => c.args.join(" ").includes("AppendAllText"));
+  assert.ok(
+    failingAppends.length <= 3,
+    `tracing must give up after the failure budget (saw ${failingAppends.length})`,
+  );
+
+  // A writer that REJECTS: the same tolerance, one attempt then silence.
+  const throwing = fakeProcess((call) => {
+    if (call.args.join(" ").includes("AppendAllText")) throw new Error("spawn exploded");
+    return defaultScript(call);
+  });
+  const app2 = runAppHalf(throwing, "windows", { setTimeout: fakeSetTimeout });
+  const { harness: h2 } = wiredSession(
+    app2,
+    fakeCapture(hostWav(Array.from({ length: 16000 }, () => 0.5))),
+  );
+  await h2.command("record").run();
+  await h2.command("record").run();
+  await settleTraces();
+  assert.deepEqual(h2.composer.insertText, ["hello world"], "the session must complete");
+  assert.equal(h2.toast.errors.length, 0);
+});
+
+test("a trace path query that fails disables tracing silently", async () => {
+  // The tracer's boot query is the FIRST host-facts call; failing only that
+  // one keeps the engine path (the second query) alive.
+  let factsCalls = 0;
+  const process = fakeProcess((call) => {
+    const command = call.args.join(" ");
+    if (command.includes("LOCALAPPDATA")) {
+      factsCalls++;
+      if (factsCalls === 1) return { ok: false, code: 1, stdout: "", stderr: "no facts" };
+    }
+    return defaultScript(call);
+  });
+  const app = runAppHalf(process, "windows", { setTimeout: immediateSetTimeout });
+  const { harness } = wiredSession(
+    app,
+    fakeCapture(hostWav(Array.from({ length: 16000 }, () => 0.5))),
+  );
+  await harness.command("record").run();
+  await harness.command("record").run();
+  await settleTraces();
+  assert.deepEqual(harness.composer.insertText, ["hello world"], "the session must complete");
+  assert.equal(traceLinesOf(process).length, 0, "no lines without a resolved path");
+  assert.equal(
+    process.calls.filter((call) => call.args.join(" ").includes("AppendAllText")).length,
+    0,
+    "a disabled tracer must not spawn writers",
+  );
 });
