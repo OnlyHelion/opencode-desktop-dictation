@@ -3,8 +3,9 @@
 // same one-shot CLI and model bundle the ci-decode-probe uses (ticket #38),
 // but end-to-end through the production code path: the app half's prepare,
 // the profile's host-facts query, the base64 file reader/writer, the hint
-// preparation and the engine spawn are ALL the shipped code. Only the host
-// wiring is faked, and the fake Process service really spawns.
+// preparation, the round-5 Store handoff (request in, answer out) and the
+// engine spawn are ALL the shipped code. Only the host wiring is faked, and
+// the fake Process service really spawns.
 //
 // Inputs (both must exist; the first comes with the legacy download):
 // - models/test_wavs/en.wav: genuine speech bundled with the sherpa-onnx
@@ -35,6 +36,81 @@ const guiWav = loadGuiModule<{
   encodeWav(samples: Float32Array, sampleRate?: number): Uint8Array;
 }>("wav.js");
 const guiBase64 = loadGuiModule<{ encode(bytes: Uint8Array): string }>("base64.js");
+const handoffWire = loadGuiModule<{ reqName(id: string): string; resName(id: string): string }>(
+  "handoff.js",
+);
+const PLUGIN_ID = "opencode-desktop-dictation";
+const REQ_NAME = handoffWire.reqName(PLUGIN_ID);
+const RES_NAME = handoffWire.resName(PLUGIN_ID);
+
+// ---------------------------------------------------------------------------
+// The fake Store (round 5's transport): Memory stores keyed by name, Changed
+// fires SYNCHRONOUSLY on Set - the same simplification the seam-2 tests make.
+// The app half's handoff watches REQ_NAME and answers on RES_NAME; this
+// script drives both ends from the test realm.
+// ---------------------------------------------------------------------------
+
+interface StoreEntry {
+  value: unknown;
+  listeners: ((value: unknown) => void)[];
+}
+
+const storeEntries = new Map<string, StoreEntry>();
+function entryFor(name: string, initial: unknown): StoreEntry {
+  let entry = storeEntries.get(name);
+  if (entry === undefined) {
+    entry = { value: initial, listeners: [] };
+    storeEntries.set(name, entry);
+  }
+  return entry;
+}
+const storeService = {
+  Memory: (name: string, initial: unknown) => {
+    const entry = entryFor(name, initial);
+    return {
+      Get: () => entry.value,
+      Set: (value: unknown) => {
+        entry.value = value;
+        for (const cb of [...entry.listeners]) cb(value);
+      },
+      Version: () => 0,
+      Changed: {
+        Connect: (cb: (value: unknown) => void) => {
+          entry.listeners.push(cb);
+          return {
+            Connected: true,
+            Disconnect: () => {
+              const i = entry.listeners.indexOf(cb);
+              if (i >= 0) entry.listeners.splice(i, 1);
+            },
+          };
+        },
+      },
+    };
+  },
+};
+
+// One transcription through the production handoff: watch the res store for
+// the answer carrying `id`, then Set the request. The bound is the real
+// engine's scale (the CLI timeout plus a margin), not a test fake's.
+async function requestTranscribe(wavB64: string, id: string): Promise<TranscribeResult> {
+  const reqValue = storeService.Memory(REQ_NAME, null);
+  const resValue = storeService.Memory(RES_NAME, null);
+  return await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`handoff answer for ${id} timed out`));
+    }, 180_000);
+    const conn = resValue.Changed.Connect((value) => {
+      if (value !== null && typeof value === "object" && (value as { id?: string }).id === id) {
+        clearTimeout(timer);
+        conn.Disconnect();
+        const answer = value as { result?: TranscribeResult };
+        resolve(answer.result ?? { ok: false, message: "handoff answer carried no result" });
+      }
+    });
+    reqValue.Set({ id, kind: "transcribe", wavB64 });
+  });
+}
 
 // The genuine-speech sample that ships inside the legacy model download.
 function speechWavPath(): string {
@@ -171,13 +247,7 @@ interface TranscribeResult {
 }
 
 let appSetup: ((ctx: unknown) => void) | undefined;
-const provisions: {
-  id: string;
-  value: {
-    transcribe?(wavB64: string): Promise<TranscribeResult>;
-    write?(text: string): Promise<void>;
-  };
-}[] = [];
+const provisions: { id: string; value: { write?(text: string): Promise<void> } }[] = [];
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "t48-decode-proof-"));
 
 loadHalf("app.js", {
@@ -192,18 +262,12 @@ loadHalf("app.js", {
 });
 
 const ctx = {
-  id: "opencode-desktop-dictation",
+  id: PLUGIN_ID,
   GetService: (name: string) => {
     switch (name) {
       case "Contracts":
         return {
-          Provide: (
-            id: string,
-            value: {
-              transcribe?(wavB64: string): Promise<TranscribeResult>;
-              write?(text: string): Promise<void>;
-            },
-          ) => {
+          Provide: (id: string, value: { write?(text: string): Promise<void> }) => {
             provisions.push({ id, value });
           },
         };
@@ -216,18 +280,25 @@ const ctx = {
         };
       case "System":
         return { RandomId: () => randomUUID(), Now: () => Date.now() };
+      case "Store":
+        return storeService;
       default:
         throw new Error(`unexpected service: ${name}`);
     }
   },
 };
 appSetup?.(ctx);
-const provided = provisions.find((p) => p.id === "opencode-desktop-dictation.transcribe");
-if (provided === undefined || provided.value.transcribe === undefined) {
-  throw new Error("the app half did not Provide the contract");
+// Round 5's pin: the transcription contract is GONE (an async function's
+// return does not cross the Contracts hop); only the trace contract is
+// Provided, and the handoff stores exist under the shared names.
+const provisionIds = provisions.map((p) => p.id);
+if (provisionIds.join(",") !== "opencode-desktop-dictation.trace") {
+  throw new Error(`the app half must Provide only the trace contract (saw ${provisionIds})`);
 }
-const transcribe = provided.value.transcribe;
-console.log(`contract: ${provided.id}`);
+if (!storeEntries.has(REQ_NAME) || !storeEntries.has(RES_NAME)) {
+  throw new Error("the app half did not create the handoff stores");
+}
+console.log(`contract: opencode-desktop-dictation.trace (handoff: ${REQ_NAME} / ${RES_NAME})`);
 console.log(`temp dir: ${tempDir}`);
 
 // ---------------------------------------------------------------------------
@@ -253,12 +324,12 @@ console.log(
 console.log(`tone:   ${FIXTURE} (${toneBytes.length} bytes)`);
 
 const speechStarted = Date.now();
-const speechResult = await transcribe(guiBase64.encode(speechHostWav));
+const speechResult = await requestTranscribe(guiBase64.encode(speechHostWav), "proof-speech");
 const speechMs = Date.now() - speechStarted;
 console.log(`speech result (${speechMs} ms): ${JSON.stringify(speechResult)}`);
 
 const toneStarted = Date.now();
-const toneResult = await transcribe(guiBase64.encode(toneBytes));
+const toneResult = await requestTranscribe(guiBase64.encode(toneBytes), "proof-tone");
 const toneMs = Date.now() - toneStarted;
 console.log(`tone result (${toneMs} ms): ${JSON.stringify(toneResult)}`);
 
