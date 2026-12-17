@@ -19,10 +19,23 @@
 // Escape-cancel are editable command binds that DECLINE the key (return
 // false) when no session is active - the composer keeps its keys. While the
 // final pass runs, Enter is held (the send must not beat the transcript).
+// The bind spellings are the contract's capitalized key names ("Enter",
+// "Escape" - its key tables spell them so); the 2026-12-17 real-host round
+// stopped and cancelled only via the pill, consistent with the lowercase
+// forms never parsing. P1b (probe47) verifies the question.
+//
+// Boundary robustness (the 2026-12-17 round): the Contracts hop answered
+// once with a foreign object before the app half had finished, and a dead
+// app half left the transcript await pending forever. Both are bounded now:
+// the result is validated against the contract shape (a foreign answer is a
+// readable error plus a trace of what arrived - never a dereference crash),
+// and the hop races a settle deadline (the CLI timeout plus a margin), so a
+// silent app half toasts readably instead of hanging the pill.
 const plugin = require("@opencode/plugin");
 const chunked = require("./chunked.js");
 const pill = require("./pill.js");
 const wav = require("./wav.js");
+const engine = require("./engine.js");
 const { SOUND_LEVEL } = require("./level.js");
 
 // The meter/pill tick: elapsed redraws on the second boundary, the heard
@@ -35,12 +48,73 @@ const METER_CELLS = 8;
 const ENGINE_UNAVAILABLE =
   "The Dictation engine is not available. Reload the plugin or restart Desktop, then try again.";
 
+// The settle deadline: the engine CLI's own timeout plus a margin. A hop
+// that stays silent past it is dead - the pill must never hang on a dead
+// app half (the 2026-12-17 round hung exactly there).
+const SETTLE_TIMEOUT_MS = engine.CLI_TIMEOUT_S * 1000 + 30_000;
+const STALL_MESSAGE =
+  `The Dictation app half did not answer within ${Math.round(SETTLE_TIMEOUT_MS / 1000)} s - ` +
+  "it may have died. Reload the plugin or restart Desktop, then try again.";
+const FOREIGN_RESULT_MESSAGE =
+  "The Dictation app half answered with an unexpected result - the boundary hop may have answered before the app half finished. Try again; restart Desktop if it persists.";
+// The deadline's rejection value: identified by identity in the catch (the
+// rejection is our own timer's - it never crosses a realm boundary).
+const stallSentinel = { stalled: true };
+
 // Duck-typed message: a rejection from the host is a foreign-realm Error, and
 // `instanceof Error` would miss it.
 function errorMessage(err) {
   return err !== null && typeof err === "object" && typeof err.message === "string"
     ? err.message
     : String(err);
+}
+
+// A safe description of a value that is NOT the contract's result shape:
+// what the boundary hop answers when it did not wait for the app half (the
+// 2026-12-17 trace shows the hop settling mid-decode, and finish() dying on
+// result.text.length). Never touches the value unsafely.
+//
+// @param {unknown} value
+// @returns {string}
+function describeForeign(value) {
+  try {
+    if (value === null) return "null";
+    if (typeof value === "object" && value !== null) {
+      let keys = "?";
+      try {
+        keys = Object.keys(value).slice(0, 6).join(",") || "(none)";
+      } catch {
+        keys = "?";
+      }
+      return `object{${keys}}`;
+    }
+    if (typeof value === "function") return "function";
+    return `${typeof value}:${String(value).slice(0, 40)}`;
+  } catch {
+    return "undescribed";
+  }
+}
+
+// The contract's result check: { ok: true, text } or { ok: false, message }.
+// finish() consumes a verdict, never the raw value - a foreign answer is a
+// readable error plus a trace of what arrived, never a crash.
+//
+// @param {any} result the hop's answer, of any shape
+// @returns {{ kind: "none" } | { kind: "foreign", described: string } | { kind: "error", message: string } | { kind: "ok", text: string }}
+function contractResult(result) {
+  if (result === null || result === undefined) return { kind: "none" };
+  if (typeof result !== "object") return { kind: "foreign", described: describeForeign(result) };
+  if (result.ok === true) {
+    return typeof result.text === "string"
+      ? { kind: "ok", text: result.text }
+      : { kind: "foreign", described: `ok-without-text ${describeForeign(result)}` };
+  }
+  if (result.ok === false) {
+    return typeof result.message === "string"
+      ? { kind: "error", message: result.message }
+      : { kind: "foreign", described: `not-ok-without-message ${describeForeign(result)}` };
+  }
+  return { kind: "foreign", described: describeForeign(result) };
 }
 
 /**
@@ -224,6 +298,28 @@ function setup(ctx) {
       Toast.Error("Dictation error", message);
       return;
     }
+    try {
+      await finishAfterStop(bytes);
+    } catch (err) {
+      // The safety net: an unexpected throw must never kill the half or hang
+      // the pill - the phase resets, the user gets a readable toast. Every
+      // expected failure path toasts inside finishAfterStop and returns.
+      phase = "idle";
+      redraw();
+      const message = errorMessage(err);
+      tracePoint(`window finish error message=${message}`);
+      try {
+        Toast.Error("Dictation error", message);
+      } catch {
+        // The toast itself failed: nothing is left to do but keep the state
+        // consistent (done above) - the trace line above is the record.
+      }
+    }
+  }
+
+  // The tail of finish(): encode, cross the boundary, validate, deliver.
+  // Split out so finish()'s safety net wraps it as one unit.
+  async function finishAfterStop(bytes) {
     const api = engineApi();
     if (api === null) {
       phase = "idle";
@@ -234,6 +330,7 @@ function setup(ctx) {
       return;
     }
     let result;
+    let stalled = false;
     try {
       // The buffer crosses the Contracts boundary as base64: plain data,
       // encoded in chunks with yields between (the host's 250 ms guard).
@@ -243,26 +340,64 @@ function setup(ctx) {
         `window encode chunks=${encodeStats.chunks ?? 0} yields=${encodeStats.yields ?? 0} bytes=${bytes.length}`,
       );
       tracePoint("window contract begin");
-      result = await api.transcribe(wavB64);
+      // The settle deadline: a hop that never answers (a dead app half) must
+      // not hang the pill. The timer is cleared when the hop settles either
+      // way - it cannot outlive the session.
+      if (typeof setTimeout === "function") {
+        /** @type {number | null} */
+        let deadlineTimer = null;
+        const deadline = new Promise((resolve, reject) => {
+          deadlineTimer = setTimeout(() => reject(stallSentinel), SETTLE_TIMEOUT_MS);
+        });
+        try {
+          result = await Promise.race([api.transcribe(wavB64), deadline]);
+        } finally {
+          if (deadlineTimer !== null) clearTimeout(deadlineTimer);
+        }
+      } else {
+        // No timer in this sandbox: no deadline is possible; the await stands
+        // alone (the app half's liveness is all we have).
+        result = await api.transcribe(wavB64);
+      }
     } catch (err) {
-      // A throw across the boundary still carries a readable message.
-      result = { ok: false, message: errorMessage(err) };
+      if (err === stallSentinel) {
+        stalled = true;
+        result = { ok: false, message: STALL_MESSAGE };
+      } else {
+        // A throw across the boundary still carries a readable message.
+        result = { ok: false, message: errorMessage(err) };
+      }
     }
+    if (stalled) tracePoint("window contract settle timeout");
     phase = "idle";
     redraw();
     tracePoint("window deliver begin");
-    if (result === null || result === undefined || result.ok === false) {
-      const message =
-        result !== null && result !== undefined && typeof result.message === "string"
-          ? result.message
-          : "The engine returned no result";
-      tracePoint(`window contract end ok=false message=${message}`);
-      tracePoint(`window deliver end branch=error message=${message}`);
-      Toast.Error("Dictation error", message);
+    const verdict = contractResult(result);
+    if (verdict.kind === "none") {
+      tracePoint("window contract end ok=false message=engine-returned-no-result");
+      tracePoint("window deliver end branch=error message=engine-returned-no-result");
+      Toast.Error("Dictation error", "The engine returned no result");
       return;
     }
-    tracePoint(`window contract end ok=true text=${result.text.length}`);
-    if (!result.text) {
+    if (verdict.kind === "foreign") {
+      // The hop answered with something that is not the contract's result -
+      // traced as what it was (the next round reads the shape), never
+      // dereferenced. The 2026-12-17 round died here: the hop settled early
+      // with a foreign object and result.text.length threw uncaught.
+      tracePoint(`window contract foreign ${verdict.described}`);
+      tracePoint("window contract end ok=false message=foreign-result");
+      tracePoint("window deliver end branch=error message=foreign-result");
+      Toast.Error("Dictation error", FOREIGN_RESULT_MESSAGE);
+      return;
+    }
+    if (verdict.kind === "error") {
+      tracePoint(`window contract end ok=false message=${verdict.message}`);
+      tracePoint(`window deliver end branch=error message=${verdict.message}`);
+      Toast.Error("Dictation error", verdict.message);
+      return;
+    }
+    tracePoint(`window contract end ok=true text=${verdict.text.length}`);
+    if (!verdict.text) {
       // Nothing to transcribe: the trim found no sample above the sound gate,
       // or the recording was too short for the engine. The old no-speech toast.
       tracePoint("window deliver end branch=no-speech");
@@ -275,23 +410,32 @@ function setup(ctx) {
       // No composer to aim at: the words are recoverable, never lost.
       // (#50 owns the full delivery tree.)
       tracePoint("window deliver end branch=clipboard");
-      System.CopyText(result.text);
+      System.CopyText(verdict.text);
       Toast.Info("Transcript copied to clipboard", "No composer was open to insert into.");
       return;
     }
     tracePoint("window deliver end branch=insert");
-    Composer.InsertText(result.text);
+    Composer.InsertText(verdict.text);
     Composer.Focus();
   }
 
   function cancel() {
     if (phase !== "recording" || capture === null) return;
-    capture.Cancel();
+    tracePoint("window cancel begin");
+    const handle = capture;
     capture = null;
     stopTick();
-    phase = "idle";
+    try {
+      handle.Cancel();
+      tracePoint("window cancel end");
+    } catch (err) {
+      // A throwing Cancel must not strand the session: the phase resets
+      // either way, and the trace says what happened.
+      tracePoint(`window cancel end error=${errorMessage(err)}`);
+    }
     // The composer was never written to during a session: cancelling leaves
     // it exactly as it was.
+    phase = "idle";
     redraw();
   }
 
@@ -327,7 +471,14 @@ function setup(ctx) {
     title: "Dictation: Stop recording",
     // A modifier of the record command, not a palette action.
     hidden: true,
-    bind: "enter",
+    // The capitalized spelling: the contract's key tables spell the special
+    // keys capitalized (api.md UiFrameProps.keys lists `Enter`, `Escape`,
+    // `ArrowUp`, ...; the chord examples are `mod+Enter`, `alt+ArrowUp`), and
+    // the lowercase spellings never appear for special keys. The 2026-12-17
+    // real-host round stopped and cancelled only via the pill - consistent
+    // with the lowercase binds never parsing. P1b (probe47) verifies parsing,
+    // focused firing and decline for both spellings.
+    bind: "Enter",
     // The keybind fires while the composer has focus.
     editable: true,
     run: () => {
@@ -341,7 +492,8 @@ function setup(ctx) {
     id: "cancel",
     title: "Dictation: Cancel recording",
     hidden: true,
-    bind: "escape",
+    // The capitalized spelling - see the stop command's bind comment.
+    bind: "Escape",
     editable: true,
     run: () => {
       if (phase === "recording") {

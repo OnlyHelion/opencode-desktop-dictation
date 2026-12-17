@@ -78,8 +78,12 @@ function setup(ctx) {
     if (resolved !== null) return resolved;
     const platform = App.Platform;
     const commands = platformProfile({ platform });
+    // The asset query (the host facts spawn): the first utterance's first
+    // Process call - traced so a death here localizes (2026-12-17 round).
+    traceIt("app asset query begin");
     const out = await Process.RunAsync(commands.hostFacts);
     if (!out.ok) {
+      traceIt(`app asset query end ok=false error=${out.error ?? "failed"}`);
       throw new Error(out.error ?? "Could not resolve the app data directory and core count");
     }
     const lines = out.stdout
@@ -87,6 +91,7 @@ function setup(ctx) {
       .map((line) => line.trim())
       .filter((line) => line !== "");
     const assetRoot = lines[0] ?? "";
+    traceIt(`app asset query end ok=${assetRoot !== "" ? "true" : "false"} lines=${lines.length}`);
     if (assetRoot === "") throw new Error("Could not resolve the app data directory");
     const count = (text) => {
       const value = Number.parseInt(text ?? "", 10);
@@ -133,18 +138,40 @@ function setup(ctx) {
     }
     hintFlagsCache = [];
     try {
+      // Every stage of the first utterance's hint build is traced and
+      // chunked: the 2026-12-17 round died somewhere in this stretch
+      // (prepare -> engine begin) and these points localize the death.
+      traceIt("app hints read begin");
       const read = await Process.RunAsync(p.fileReader(p.modelFiles.tokens));
+      traceIt(`app hints read end ok=${read.ok} stdout=${(read.stdout ?? "").length}`);
       if (read.ok) {
-        // Chunked with yields: the tokens file reads as ~125 KB of base64 and
-        // the vocab build is the next synchronous stretch.
-        const tokens = utf8.decode(await chunked.decodeBase64(read.stdout));
-        await chunked.hostYield();
+        // Chunked with yields at every stage: the tokens file reads as
+        // ~125 KB of base64, decodes to ~94 KB of UTF-8, and the vocab
+        // build is the heaviest synchronous work of the first utterance.
+        const tokensBytes = await chunked.decodeBase64(read.stdout);
+        traceIt(`app hints b64 decode end bytes=${tokensBytes.length}`);
+        const tokens = await chunked.decodeUtf8(tokensBytes);
+        traceIt(`app hints utf8 decode end chars=${tokens.length}`);
+        const vocabStats = {};
+        const vocab = await chunked.bpeVocabAsync(tokens, undefined, vocabStats);
+        traceIt(`app hints split end lines=${vocabStats.lines ?? 0}`);
+        // The rank stage: the requirement's "sort". There IS no sort - the
+        // rank is the negated line index (an O(n) map), chunked with yields;
+        // the engine orders by the score at load.
+        traceIt(`app hints rank end lines=${vocabStats.ranked ?? 0}`);
+        traceIt(`app hints join end chars=${vocabStats.joined ?? 0}`);
         const dir = App.TempDir();
-        const vocab = p.join(dir, "bpe.vocab");
-        const words = p.join(dir, "hints.txt");
-        await writeFile(p, vocab, utf8.encode(hints.bpeVocab(tokens)));
-        await writeFile(p, words, utf8.encode(`${hints.HINT_WORDS.join("\n")}\n`));
-        hintFlagsCache = hints.hintFlagArgs(vocab, words);
+        const vocabPath = p.join(dir, "bpe.vocab");
+        const wordsPath = p.join(dir, "hints.txt");
+        // The utf8 encodes are chunked too: the vocab is ~100 KB of output
+        // and its encode is one of the death stretch's linear builds.
+        const vocabBytes = await chunked.encodeUtf8(vocab);
+        await writeFile(p, vocabPath, vocabBytes);
+        traceIt(`app hints write end file=bpe.vocab bytes=${vocabBytes.length}`);
+        const wordsBytes = await chunked.encodeUtf8(`${hints.HINT_WORDS.join("\n")}\n`);
+        await writeFile(p, wordsPath, wordsBytes);
+        traceIt(`app hints write end file=hints.txt bytes=${wordsBytes.length}`);
+        hintFlagsCache = hints.hintFlagArgs(vocabPath, wordsPath);
         traceIt(
           `app hints state=${hintFlagsCache.length === 0 ? "none" : `flags=${hintFlagsCache.length}`}`,
         );
@@ -201,10 +228,20 @@ function setup(ctx) {
         throw new Error("The plugin has no temp directory to write the recording to");
       }
       const wavPath = p.join(dir, `rec-${System.RandomId()}.wav`);
+      // The recording write: a 150 KB recording is ~200 KB of base64 stdin -
+      // chunked (32 KB slices) and traced, the stretch the window half's own
+      // encode proved can be the heaviest single pass of a round.
+      traceIt(`app wav write begin bytes=${prepared.wav.length}`);
       await writeFile(p, wavPath, prepared.wav);
+      traceIt(`app wav write end bytes=${prepared.wav.length}`);
+      const threads = engine.clampThreads(physical, logical ?? engine.DEFAULT_THREADS);
+      traceIt(
+        `app threads end physical=${physical === undefined ? "?" : physical}` +
+          ` logical=${logical === undefined ? "?" : logical} used=${threads}`,
+      );
       const args = engine.buildEngineArgs({
         ...p.modelFiles,
-        threads: engine.clampThreads(physical, logical ?? engine.DEFAULT_THREADS),
+        threads,
         wav: wavPath,
         hints: await hintFlagArgs(p),
       });

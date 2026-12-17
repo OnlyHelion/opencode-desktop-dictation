@@ -24,7 +24,7 @@ const { platformProfile } = require("./profile.js");
 
 // The build stamp: bump this constant with every instrumented build so the
 // trace file tells builds apart.
-const BUILD = "trace-v1";
+const BUILD = "trace-v2";
 const FILENAME = "opencode-dictation-trace.log";
 // Lines queued but not yet flushed; past this the oldest are dropped.
 const MAX_BUFFER = 2000;

@@ -68,16 +68,39 @@ const HINT_SCORE = 2.5;
 // which the bundle does not ship. tokens.txt ("<token> <id>" per line) holds
 // the same pieces, and ranking them by id is what sentencepiece BPE scores
 // are. Port verbatim from src/hints.ts.
+//
+// The stages are separate pure functions so gui/chunked.js can drive them in
+// bounded slices with yields between (the 2026-12-17 round died in the
+// unbounded vocab build): bpeLines splits AND filters, bpeRankLine is the
+// per-line rank (the negated line index - an O(n) map, not a sort; the
+// engine orders by the score at load), and bpeVocab is the whole-input
+// composition the seam-1 pins.
+/**
+ * The vocab lines: split on \r?\n, empty lines dropped.
+ * @param {string} tokens
+ * @returns {string[]}
+ */
+function bpeLines(tokens) {
+  return tokens.split(/\r?\n/).filter((line) => line !== "");
+}
+
+/**
+ * One ranked vocab line: the token (everything before its last space) with
+ * the negated line index as the engine's score.
+ * @param {string} line
+ * @param {number} id the line's index in the filtered list
+ * @returns {string}
+ */
+function bpeRankLine(line, id) {
+  return `${line.slice(0, line.lastIndexOf(" "))}\t${-id}\n`;
+}
+
 /**
  * @param {string} tokens
  * @returns {string}
  */
 function bpeVocab(tokens) {
-  return tokens
-    .split(/\r?\n/)
-    .filter((line) => line !== "")
-    .map((line, id) => `${line.slice(0, line.lastIndexOf(" "))}\t${-id}\n`)
-    .join("");
+  return bpeLines(tokens).map(bpeRankLine).join("");
 }
 
 /**
@@ -98,4 +121,4 @@ function hintFlagArgs(vocabPath, wordsPath) {
   ];
 }
 
-module.exports = { HINT_WORDS, HINT_SCORE, bpeVocab, hintFlagArgs };
+module.exports = { HINT_WORDS, HINT_SCORE, bpeLines, bpeRankLine, bpeVocab, hintFlagArgs };
