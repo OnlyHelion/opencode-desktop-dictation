@@ -22,8 +22,18 @@ interface WavModule {
 }
 
 interface Chunked {
+  BASE64_CHUNK: number;
+  UTF8_CHUNK: number;
+  LINE_CHUNK: number;
   encodeBase64(bytes: Uint8Array, yieldToHost?: () => Promise<void>): Promise<string>;
   decodeBase64(text: string, yieldToHost?: () => Promise<void>): Promise<Uint8Array>;
+  decodeUtf8(bytes: Uint8Array, yieldToHost?: () => Promise<void>): Promise<string>;
+  encodeUtf8(text: string, yieldToHost?: () => Promise<void>): Promise<Uint8Array>;
+  bpeVocabAsync(
+    tokens: string,
+    yieldToHost?: () => Promise<void>,
+    stats?: { lines?: number; ranked?: number; joined?: number },
+  ): Promise<string>;
   prepareAsync(
     hostWav: Uint8Array,
     yieldToHost?: () => Promise<void>,
@@ -39,6 +49,10 @@ const base64 = loadGuiModule<{
   encode(bytes: Uint8Array): string;
   decode(text: string): Uint8Array;
 }>("base64.js");
+const utf8 = loadGuiModule<{ encode(t: string): Uint8Array; decode(b: Uint8Array): string }>(
+  "utf8.js",
+);
+const hints = loadGuiModule<{ bpeVocab(tokens: string): string }>("hints.js");
 
 // The host-shaped RIFF the Audio service writes (LIST chunk and all), built
 // the same way the seam-2 tests build theirs.
@@ -106,9 +120,10 @@ test("the chunked pipeline matches the reference on a one-second utterance", asy
 });
 
 test("the chunked pipeline matches the reference across chunk boundaries", async () => {
-  // 30 s = 480 k samples: two sample chunks per pass, and the second chunk's
-  // start (262144) is NOT a levelling-block multiple (160) - the block-edge
-  // re-computation has to agree with the whole run exactly.
+  // 30 s = 480 k samples: 30 sample chunks per pass (16384 each), and a
+  // chunk's start (16384) is NOT a levelling-block multiple (160; 16384 %
+  // 160 = 64) - the block-edge re-computation has to agree with the whole
+  // run exactly.
   const riff = hostRiff(constant(30 * wav.SAMPLE_RATE, 0.5));
   const yields = countingYield();
   const chunkedOut = await chunked.prepareAsync(riff, yields.yieldToHost);
@@ -192,4 +207,99 @@ test("small base64 costs no yields", async () => {
   assert.deepEqual([...round], [...bytes]);
   assert.equal(encodeYields.count(), 0);
   assert.equal(decodeYields.count(), 0);
+});
+
+test("the chunked utf8 decode matches the pure codec across slice boundaries", async () => {
+  // Multi-byte sequences straddling the 32 KB slices: every slice ends at a
+  // sequence start, so the chunked decode IS the whole decode - same text,
+  // same strictness. The vector mixes 1-, 2-, 3- and 4-byte sequences and
+  // is sized to land slice ends inside them.
+  const unit = "caf\u00e9 \u2581b \u4e16\u754c \ud83d\ude00 ";
+  const text = unit.repeat(4000);
+  const bytes = utf8.encode(text);
+  assert.ok(bytes.length > chunked.UTF8_CHUNK, "the vector must straddle a slice boundary");
+  const yields = countingYield();
+  const decoded = await chunked.decodeUtf8(bytes, yields.yieldToHost);
+  assert.equal(decoded, text, "the chunked decode must equal the pure one");
+  assert.equal(decoded, utf8.decode(bytes), "and the pure whole decode");
+  assert.ok(yields.count() >= 1, `the decode must yield between chunks (saw ${yields.count()})`);
+  // A truncated sequence throws in both paths - the slice walk cannot hide
+  // it behind a boundary.
+  const truncated = bytes.subarray(0, bytes.length - 2);
+  await assert.rejects(() => chunked.decodeUtf8(truncated), /UTF-8|truncated/i);
+  // Below one slice: no yields at all.
+  const smallYields = countingYield();
+  const small = await chunked.decodeUtf8(utf8.encode("caf\u00e9 \u2581b"), smallYields.yieldToHost);
+  assert.equal(small, "caf\u00e9 \u2581b");
+  assert.equal(smallYields.count(), 0);
+});
+
+test("the chunked utf8 encode matches the pure codec across slice boundaries", async () => {
+  // The same vector shape as the decode test (1-, 2-, 3- and 4-byte
+  // sequences, sized to straddle slices), plus the case that matters most:
+  // a surrogate pair split EXACTLY at the slice boundary - the end walks
+  // over low surrogates so the pair is never split.
+  const unit = "caf\u00e9 \u2581b \u4e16\u754c \ud83d\ude00 ";
+  const text = unit.repeat(4000);
+  const yields = countingYield();
+  const encoded = await chunked.encodeUtf8(text, yields.yieldToHost);
+  assert.deepEqual(
+    [...encoded],
+    [...utf8.encode(text)],
+    "the chunked encode must equal the pure one",
+  );
+  assert.ok(yields.count() >= 1, `the encode must yield between chunks (saw ${yields.count()})`);
+  const splitPair = "x".repeat(chunked.UTF8_CHUNK - 1) + "\ud83d\ude00rest";
+  const splitOut = await chunked.encodeUtf8(splitPair);
+  assert.deepEqual(
+    [...splitOut],
+    [...utf8.encode(splitPair)],
+    "a pair split at the boundary must ride whole into one slice",
+  );
+  // A lone surrogate throws in whichever slice holds it - strictness kept.
+  await assert.rejects(() => chunked.encodeUtf8("ok \ud800 tail"), /surrogate/i);
+  // Below one slice: no yields at all.
+  const smallYields = countingYield();
+  const small = await chunked.encodeUtf8("caf\u00e9 \ud83d\ude00", smallYields.yieldToHost);
+  assert.deepEqual([...small], [...utf8.encode("caf\u00e9 \ud83d\ude00")]);
+  assert.equal(smallYields.count(), 0);
+});
+
+test("the chunked vocab build matches the pure composition", async () => {
+  // The rank stage's vectors: CRLF delimiters, a trailing newline, empty
+  // lines, a lone trailing CR (kept - no delimiter followed it), and a
+  // 10 k-line vocab large enough to slice the text AND the rank passes.
+  const vectors = [
+    "",
+    "a\nb\n",
+    "a\r\nb",
+    "\r",
+    "a\n\nb\n",
+    "<unk> 0\n\u2581b 1\n",
+    Array.from({ length: 10_000 }, (_, i) => `word${i} ${i}`).join("\n"),
+  ];
+  for (const tokens of vectors) {
+    const yields = countingYield();
+    const stats: { lines?: number; ranked?: number; joined?: number } = {};
+    const built = await chunked.bpeVocabAsync(tokens, yields.yieldToHost, stats);
+    assert.equal(
+      built,
+      hints.bpeVocab(tokens),
+      `vocab mismatch for ${JSON.stringify(tokens.slice(0, 40))}...`,
+    );
+    assert.equal(stats.lines, stats.ranked, "the rank pass ranks every filtered line");
+  }
+  // The big vocab yields between slices; the small ones cost none.
+  const bigYields = countingYield();
+  await chunked.bpeVocabAsync(
+    Array.from({ length: 10_000 }, (_, i) => `word${i} ${i}`).join("\n"),
+    bigYields.yieldToHost,
+  );
+  assert.ok(
+    bigYields.count() >= 1,
+    `the big vocab must yield between slices (saw ${bigYields.count()})`,
+  );
+  const smallYields = countingYield();
+  await chunked.bpeVocabAsync("a\nb\n", smallYields.yieldToHost);
+  assert.equal(smallYields.count(), 0);
 });

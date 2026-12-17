@@ -644,14 +644,17 @@ test("the window half registers the record, stop and cancel commands and the sta
   const record = harness.command("record");
   assert.equal(record.bind, "mod+d");
   // Enter-stop and Escape-cancel fire while the composer has focus, stay out
-  // of the palette, and decline the key when no session is active.
+  // of the palette, and decline the key when no session is active. The bind
+  // spellings are the contract's capitalized key names (the 2026-12-17 round
+  // never fired the lowercase forms - consistent with them not parsing;
+  // P1b in probe47 verifies the question for both spellings).
   for (const id of ["stop", "cancel"]) {
     const spec = harness.command(id);
     assert.equal(spec.editable, true, `${id} must be editable`);
     assert.equal(spec.hidden, true, `${id} stays out of the palette`);
   }
-  assert.equal(harness.command("stop").bind, "enter");
-  assert.equal(harness.command("cancel").bind, "escape");
+  assert.equal(harness.command("stop").bind, "Enter");
+  assert.equal(harness.command("cancel").bind, "Escape");
   assert.equal(harness.pills.length, 1);
   assert.equal(harness.statusPill.id, "status");
   assert.equal(typeof harness.statusPill.run, "function");
@@ -847,12 +850,7 @@ test("the window half encodes a cap-scale capture in chunks with yields", async 
   const big = new Uint8Array(2 * 1024 * 1024); // 2 MB -> ~2.7 MB of base64
   for (let i = 0; i < big.length; i++) big[i] = (i * 31 + 7) % 256;
   const capture = fakeCapture(big);
-  let yields = 0;
-  const fakeSetTimeout = (cb: () => void) => {
-    yields++;
-    cb();
-    return 0;
-  };
+  const timers = fakeTimers();
   let received = "";
   const api = {
     transcribe: async (wavB64: string) => {
@@ -860,11 +858,35 @@ test("the window half encodes a cap-scale capture in chunks with yields", async 
       return { ok: true as const, text: "x" };
     },
   };
-  const harness = runWindowHalf(capture, fakeClock(), api, { setTimeout: fakeSetTimeout });
+  const harness = runWindowHalf(capture, fakeClock(), api, timers.globals);
   await harness.command("record").run(); // start
   await harness.command("record").run(); // stop -> chunked encode -> transcribe
   await flush();
-  assert.ok(yields >= 2, `the encode must yield between chunks (saw ${yields})`);
+  assert.ok(timers.yields() >= 2, `the encode must yield between chunks (saw ${timers.yields()})`);
+  assert.equal(received, base64.encode(big), "the chunked encode must equal the pure one");
+  assert.deepEqual(harness.composer.insertText, ["x"]);
+});
+
+test("a 150 KB recording encodes in bounded chunks, not one pass", async () => {
+  // The 2026-12-17 round encoded a 150 KB recording in ONE chunk
+  // (yields=0): the 32 KB rule must slice it into 150382 / 32766 = 5 chunks
+  // with 4 yields between them.
+  const big = new Uint8Array(150382);
+  for (let i = 0; i < big.length; i++) big[i] = (i * 31 + 7) % 256;
+  const capture = fakeCapture(big);
+  const timers = fakeTimers();
+  let received = "";
+  const api = {
+    transcribe: async (wavB64: string) => {
+      received = wavB64;
+      return { ok: true as const, text: "x" };
+    },
+  };
+  const harness = runWindowHalf(capture, fakeClock(), api, timers.globals);
+  await harness.command("record").run(); // start
+  await harness.command("record").run(); // stop -> chunked encode -> transcribe
+  await flush();
+  assert.equal(timers.yields(), 4, "the 150 KB encode must yield between its 5 chunks");
   assert.equal(received, base64.encode(big), "the chunked encode must equal the pure one");
   assert.deepEqual(harness.composer.insertText, ["x"]);
 });
@@ -884,12 +906,28 @@ async function settleTraces() {
   for (let i = 0; i < 10; i++) await flush();
 }
 
-// The fake sandbox timer: yields resolve immediately (the counts live in the
-// chunked encode/prepare stats, not here).
-const immediateSetTimeout = (cb: () => void) => {
-  cb();
-  return 0;
-};
+// The fake sandbox timers: 0 ms yields resolve immediately (the counts live
+// in the chunked encode/prepare stats); deadline-scale timers (the settle
+// deadline: the CLI timeout plus a margin) park for the test to fire or let
+// be - a fake that fires those too would time out every session.
+function fakeTimers() {
+  let yields = 0;
+  const deadlines: { cb: () => void; ms: number }[] = [];
+  const setTimeout = (cb: () => void, ms?: number) => {
+    if (typeof ms === "number" && ms >= 1000) {
+      deadlines.push({ cb, ms });
+      return deadlines.length;
+    }
+    yields++;
+    cb();
+    return 0;
+  };
+  return {
+    globals: { setTimeout, clearTimeout: () => {} },
+    yields: () => yields,
+    deadlines,
+  };
+}
 
 function traceLinesOf(process: FakeProcess): string[] {
   const lines: string[] = [];
@@ -904,9 +942,12 @@ function traceLinesOf(process: FakeProcess): string[] {
 
 // A full wired session: the app half's transcribe AND trace provisions serve
 // the window half (the fake Contracts.Use answers every id with one object).
+// extraGlobals replaces the timer globals when a test needs to fire the
+// settle deadline by hand.
 function wiredSession(
   app: AppHarness,
   capture: FakeCapture,
+  extraGlobals: Record<string, unknown> = {},
 ): { harness: WindowHarness; write: (text: string) => Promise<void> } {
   const traceProvision = app.provisions.find((p) => p.id === "opencode-desktop-dictation.trace");
   assert.ok(traceProvision, "the app half must Provide the trace contract");
@@ -915,14 +956,14 @@ function wiredSession(
     capture,
     fakeClock(),
     { transcribe: app.provided.value.transcribe, write },
-    { setTimeout: immediateSetTimeout },
+    { ...fakeTimers().globals, ...extraGlobals },
   );
   return { harness, write };
 }
 
 test("a full session leaves disk breadcrumbs through the app half's writer", async () => {
   const process = fakeProcess();
-  const app = runAppHalf(process, "windows", { setTimeout: immediateSetTimeout });
+  const app = runAppHalf(process, "windows", fakeTimers().globals);
   const capture = fakeCapture(hostWav(Array.from({ length: 16000 }, () => 0.5)));
   const { harness } = wiredSession(app, capture);
 
@@ -944,7 +985,7 @@ test("a full session leaves disk breadcrumbs through the app half's writer", asy
       lines.some((line) => line.includes(fragment)),
       `missing trace line: ${fragment}`,
     );
-  has("build trace-v1 platform=windows");
+  has("build trace-v2 platform=windows");
   has("window start begin");
   has("window start end handle=true");
   has("window level first=0.5000");
@@ -960,20 +1001,154 @@ test("a full session leaves disk breadcrumbs through the app half's writer", asy
   has("app level post-peak=0.9000 gain=1.8000-1.8000");
   has("app trim kept=16000");
   has("app prepare kind=utterance bytes=32044");
+  // The prepare->engine stretch, point by point: the 2026-12-17 round died
+  // in it, and these points localize the next death to a sub-step.
+  has("app asset query begin");
+  has("app asset query end ok=true lines=3");
+  has("app wav write begin bytes=32044");
+  has("app wav write end bytes=32044");
+  has("app threads end physical=8 logical=16 used=8");
+  has("app hints read begin");
+  has("app hints read end ok=true stdout=20");
+  has("app hints b64 decode end bytes=15");
+  has("app hints utf8 decode end chars=13");
+  has("app hints split end lines=2");
+  has("app hints rank end lines=2");
+  has("app hints join end chars=14");
+  has("app hints write end file=bpe.vocab bytes=16");
+  has("app hints write end file=hints.txt bytes=325");
   has("app hints state=flags=5");
   has("app engine begin");
   has("app engine end code=0 stdout=24 stderr=0");
   has("app contract end ok=true text=11");
   // Order: the build stamp leads, the deliver point ends the session.
-  assert.ok(lines[0].includes("build trace-v1"), `first line must be the build stamp: ${lines[0]}`);
+  assert.ok(lines[0].includes("build trace-v2"), `first line must be the build stamp: ${lines[0]}`);
   assert.ok(
     lines[lines.length - 1].includes("window deliver end branch=insert"),
     `last line must close the session: ${lines[lines.length - 1]}`,
   );
 });
 
+test("a hop that never settles times out readably instead of hanging the pill", async () => {
+  // The 2026-12-17 round: a dead app half left the transcript await pending
+  // forever and the pill hung. The settle deadline (the CLI timeout plus a
+  // margin) must fire: the phase resets, a readable toast names the stall,
+  // the trace records it - and the deadline is a deadline-scale timer, not
+  // an immediate yield.
+  const process = fakeProcess();
+  const app = runAppHalf(process, "windows", fakeTimers().globals);
+  const timers = fakeTimers();
+  const capture = fakeCapture(hostWav(Array.from({ length: 16000 }, () => 0.5)));
+  const { harness, write } = wiredSession(app, capture, timers.globals);
+  harness.setEngineApi({ transcribe: () => new Promise(() => {}), write }); // never settles
+  await harness.command("record").run(); // start
+  const stopping = harness.command("record").run(); // stop -> race pending
+  await flush();
+  assert.equal(timers.deadlines.length, 1, "the settle deadline must be armed");
+  assert.equal(timers.deadlines[0].ms, 150_000, "the deadline is the CLI timeout plus a margin");
+  timers.deadlines[0].cb(); // the deadline fires
+  await stopping;
+  await flush();
+  await settleTraces();
+  assert.equal(harness.show(), null, "the pill must not hang on a dead app half");
+  assert.equal(harness.toast.errors.length, 1);
+  assert.ok(
+    (harness.toast.errors[0][1] ?? "").includes("did not answer within 150 s"),
+    `the toast must name the stall: ${harness.toast.errors[0][1]}`,
+  );
+  assert.deepEqual(harness.composer.insertText, []);
+  const lines = traceLinesOf(process);
+  assert.ok(
+    lines.some((line) => line.includes("window contract settle timeout")),
+    "the settle timeout must leave a trace line",
+  );
+});
+
+test("a foreign hop answer is a readable error, never a crash", async () => {
+  // The 2026-12-17 round: the hop settled early with a foreign object and
+  // finish() died on result.text.length (uncaught). The contract check must
+  // turn ANY foreign answer into a readable toast plus a trace of the shape
+  // that arrived - the next round reads that shape.
+  const process = fakeProcess();
+  const app = runAppHalf(process, "windows", fakeTimers().globals);
+  const capture = fakeCapture(hostWav(Array.from({ length: 16000 }, () => 0.5)));
+  const { harness, write } = wiredSession(app, capture);
+  harness.setEngineApi({ transcribe: async () => ({ ok: "maybe" }), write });
+  await harness.command("record").run(); // start
+  await harness.command("record").run(); // stop -> the foreign answer
+  await flush();
+  await settleTraces();
+  assert.equal(harness.show(), null, "the session must end, never hang");
+  assert.equal(harness.toast.errors.length, 1);
+  assert.equal(harness.toast.errors[0][0], "Dictation error");
+  assert.ok((harness.toast.errors[0][1] ?? "").includes("unexpected result"));
+  assert.deepEqual(harness.composer.insertText, [], "nothing is delivered from a foreign answer");
+  const lines = traceLinesOf(process);
+  assert.ok(
+    lines.some((line) => line.includes("window contract foreign object{ok}")),
+    `the foreign shape must be traced: ${lines.join(" | ")}`,
+  );
+  assert.ok(lines.some((line) => line.includes("window deliver end branch=error")));
+});
+
+test("the bind-fire trace answers the parse question in production", async () => {
+  // Every firing of the stop/cancel binds is traced, declined or handled:
+  // the next round's file says whether Enter/Escape fire at all - P1b's
+  // question answered without the probe round.
+  const process = fakeProcess();
+  const app = runAppHalf(process, "windows", fakeTimers().globals);
+  const { harness } = wiredSession(
+    app,
+    fakeCapture(hostWav(Array.from({ length: 16000 }, () => 0.5))),
+  );
+  assert.equal(harness.command("stop").run(), false, "declined while idle");
+  assert.equal(harness.command("cancel").run(), false, "declined while idle");
+  await settleTraces();
+  const lines = traceLinesOf(process);
+  assert.ok(
+    lines.some((line) => line.includes("window stop bind fired phase=idle")),
+    "the decline must be traced",
+  );
+  assert.ok(
+    lines.some((line) => line.includes("window cancel bind fired phase=idle")),
+    "the decline must be traced",
+  );
+});
+
+test("cancel leaves its breadcrumbs, and a throwing Cancel never strands it", async () => {
+  const process = fakeProcess();
+  const app = runAppHalf(process, "windows", fakeTimers().globals);
+  const capture = fakeCapture(hostWav(Array.from({ length: 16000 }, () => 0.5)));
+  const { harness } = wiredSession(app, capture);
+  await harness.command("record").run(); // start
+  harness.command("cancel").run();
+  await settleTraces();
+  assert.ok(capture.isCancelled(), "the capture must be cancelled");
+  const lines = traceLinesOf(process);
+  assert.ok(lines.some((line) => line.includes("window cancel begin")));
+  assert.ok(lines.some((line) => line.includes("window cancel end")));
+  assert.equal(harness.show(), null);
+
+  // A throwing Cancel: the phase resets anyway and the trace says so.
+  const process2 = fakeProcess();
+  const app2 = runAppHalf(process2, "windows", fakeTimers().globals);
+  const capture2 = fakeCapture(hostWav(Array.from({ length: 16000 }, () => 0.5)));
+  capture2.handle.Cancel = () => {
+    throw new Error("cancel exploded");
+  };
+  const { harness: h2 } = wiredSession(app2, capture2);
+  await h2.command("record").run();
+  h2.command("cancel").run();
+  await settleTraces();
+  assert.equal(h2.show(), null, "a throwing Cancel must not strand the session");
+  const lines2 = traceLinesOf(process2);
+  assert.ok(
+    lines2.some((line) => line.includes("window cancel end error=cancel exploded")),
+    "the throwing Cancel must be traced",
+  );
+});
+
 test("a failing or throwing trace writer never breaks the session", async () => {
-  const fakeSetTimeout = immediateSetTimeout;
   // A writer that answers ok:false: the failure budget disables tracing.
   const failing = fakeProcess((call) => {
     if (call.args.join(" ").includes("AppendAllText")) {
@@ -981,7 +1156,7 @@ test("a failing or throwing trace writer never breaks the session", async () => 
     }
     return defaultScript(call);
   });
-  const app1 = runAppHalf(failing, "windows", { setTimeout: fakeSetTimeout });
+  const app1 = runAppHalf(failing, "windows", fakeTimers().globals);
   const { harness: h1 } = wiredSession(
     app1,
     fakeCapture(hostWav(Array.from({ length: 16000 }, () => 0.5))),
@@ -1002,7 +1177,7 @@ test("a failing or throwing trace writer never breaks the session", async () => 
     if (call.args.join(" ").includes("AppendAllText")) throw new Error("spawn exploded");
     return defaultScript(call);
   });
-  const app2 = runAppHalf(throwing, "windows", { setTimeout: fakeSetTimeout });
+  const app2 = runAppHalf(throwing, "windows", fakeTimers().globals);
   const { harness: h2 } = wiredSession(
     app2,
     fakeCapture(hostWav(Array.from({ length: 16000 }, () => 0.5))),
@@ -1026,7 +1201,7 @@ test("a trace path query that fails disables tracing silently", async () => {
     }
     return defaultScript(call);
   });
-  const app = runAppHalf(process, "windows", { setTimeout: immediateSetTimeout });
+  const app = runAppHalf(process, "windows", fakeTimers().globals);
   const { harness } = wiredSession(
     app,
     fakeCapture(hostWav(Array.from({ length: 16000 }, () => 0.5))),

@@ -19,10 +19,12 @@
 // the fallback is a plain microtask await - still an await, the thing the
 // guard message counts.
 //
-// The chunk sizes keep each synchronous slice an order of magnitude under
-// 250 ms even on a VM far slower than V8: 196608 base64 characters (a
-// multiple of 3, so encoded slices never split a group), 65536 value groups,
-// 262144 samples (~16 s of audio).
+// The 32 KB rule: no single chunk of any encode/decode/prepare pass carries
+// more than ~32 KB of data. The 2026-12-17 real-host round died inside the
+// first utterance's prepare->engine stretch with a 150 KB recording encoding
+// in ONE chunk (yields=0) and the hint-vocab build running as one atomic
+// pass - on the host's interpreted VM even the old 196608-sized slices
+// approach the 250 ms guard. Every slice below is ~32 KB of data or less.
 //
 // Async glue, not a seam-1 pure module: the pure passes it drives stay pure
 // (test/gui-chunked.test.ts pins chunked === whole on the pipeline vectors).
@@ -31,15 +33,29 @@ const base64 = require("./base64.js");
 const wav = require("./wav.js");
 const level = require("./level.js");
 const preprocess = require("./preprocess.js");
+const hints = require("./hints.js");
+const utf8 = require("./utf8.js");
 
 // Characters (decode scan) or bytes (encode) per slice. A multiple of 3: an
 // encoded slice boundary never lands inside a 3-byte group, so no "=" pad
 // ever appears mid-stream.
-const BASE64_CHUNK = 196608;
-// Value groups per decode emit slice.
-const GROUP_CHUNK = 65536;
-// Samples per slice of the pipeline's per-sample passes (~16 s of audio).
-const SAMPLE_CHUNK = 262144;
+const BASE64_CHUNK = 32766; // 3 * 10922, under 32 KB
+// Value groups per decode emit slice: 8192 groups = 24576 bytes out.
+const GROUP_CHUNK = 8192;
+// Samples per slice of the pipeline's per-sample passes: 16384 samples =
+// 32 KB of int16 audio (the WAV representation; a second fits one slice, so
+// a short utterance still costs no yields). Deliberately NOT a multiple of
+// the 160-sample levelling block (16384 % 160 = 64): slice edges stay off
+// the block grid, so blockPeaksInto's boundary re-computation is exercised
+// at every slice edge.
+const SAMPLE_CHUNK = 16384;
+// Bytes per utf8 decode slice; a slice end walks forward over continuation
+// bytes to a sequence start, so no multi-byte sequence is ever split.
+const UTF8_CHUNK = 32768;
+// Characters per vocab-split scan slice.
+const TEXT_CHUNK = 32768;
+// Vocab lines per rank/join slice.
+const LINE_CHUNK = 1024;
 
 /**
  * Yields the VM back to the host event loop: a timer macrotask when the
@@ -121,6 +137,118 @@ async function decodeBase64(text, yieldToHost = hostYield) {
     size = base64.emitInto(values, count, from, to, out, size);
   });
   return size === out.length ? out : out.subarray(0, size);
+}
+
+/**
+ * utf8.decode in slices: the tokens file's ~94 KB of UTF-8 never decodes in
+ * one synchronous pass. Every slice ends at a sequence start (the end walks
+ * forward over continuation bytes), so no multi-byte sequence is ever split
+ * and each slice's validation IS the whole-input validation - the pure
+ * decode's errors (invalid lead, truncation, overlong, surrogates) surface
+ * identically.
+ * @param {Uint8Array} bytes
+ * @param {() => Promise} [yieldToHost]
+ * @returns {Promise<string>}
+ */
+async function decodeUtf8(bytes, yieldToHost = hostYield) {
+  const parts = [];
+  let from = 0;
+  while (from < bytes.length) {
+    let to = Math.min(from + UTF8_CHUNK, bytes.length);
+    // A position inside a sequence (a continuation byte, 0x80..0xbf) drags
+    // that whole sequence into this slice; past it the next byte is a lead.
+    while (to < bytes.length && (bytes[to] & 0xc0) === 0x80) to++;
+    parts.push(utf8.decode(bytes.subarray(from, to)));
+    from = to;
+    if (from < bytes.length) await yieldToHost();
+  }
+  return parts.join("");
+}
+
+/**
+ * utf8.encode in slices: the vocab build's ~100 KB of output never encodes
+ * in one synchronous pass. A slice end walks forward over low surrogates so
+ * a surrogate pair is never split; the pure encode's strictness is preserved
+ * (a lone surrogate throws in whichever slice holds it). The slice byte
+ * arrays concatenate through one native-copy pass - no quadratic +=.
+ * @param {string} text
+ * @param {() => Promise} [yieldToHost]
+ * @returns {Promise<Uint8Array>}
+ */
+async function encodeUtf8(text, yieldToHost = hostYield) {
+  const parts = [];
+  let from = 0;
+  while (from < text.length) {
+    let to = Math.min(from + UTF8_CHUNK, text.length);
+    // A position holding a low surrogate (0xdc00..0xdfff) is the tail of a
+    // pair the boundary would split: drag the tail into this slice.
+    while (to < text.length) {
+      const code = text.charCodeAt(to);
+      if (code < 0xdc00 || code > 0xdfff) break;
+      to++;
+    }
+    parts.push(utf8.encode(text.slice(from, to)));
+    from = to;
+    if (from < text.length) await yieldToHost();
+  }
+  const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
+/**
+ * hints.bpeVocab in chunks with yields between the stages - the first
+ * utterance's heaviest build (the 2026-12-17 round died in it, unbounded).
+ * The split scans the text in slices, carrying the partial line across
+ * edges and consuming one trailing "\r" per delimiter (exactly what the
+ * pure /\r?\n/ split does); the rank maps in line slices; the join
+ * concatenates per-slice joins. The ranking IS the requirement's "sort":
+ * there is no sort - the rank is the negated line index, an O(n) map, and
+ * the engine itself orders by score at load, so no atomic block needs
+ * bounding. The pure composition stays the reference (seam-1 pins it).
+ * @param {string} tokens
+ * @param {() => Promise} [yieldToHost]
+ * @param {{ lines?: number, ranked?: number, joined?: number }} [stats]
+ *   observed stage sizes for the trace file
+ * @returns {Promise<string>}
+ */
+async function bpeVocabAsync(tokens, yieldToHost = hostYield, stats) {
+  const lines = [];
+  let rest = "";
+  await eachChunk(tokens.length, TEXT_CHUNK, yieldToHost, (from, to) => {
+    const slice = rest === "" ? tokens.slice(from, to) : rest + tokens.slice(from, to);
+    const parts = slice.split("\n");
+    // The popped tail is the partial line: it carries NO trailing "\r"
+    // strip (no delimiter followed it - the pure split keeps such a "\r").
+    rest = parts.pop() ?? "";
+    for (const part of parts) {
+      const line = part.endsWith("\r") ? part.slice(0, -1) : part;
+      if (line !== "") lines.push(line); // the empty-line filter rides here
+    }
+  });
+  if (rest !== "") lines.push(rest);
+  if (stats !== undefined) stats.lines = lines.length;
+
+  const ranked = [];
+  await eachChunk(lines.length, LINE_CHUNK, yieldToHost, (from, to) => {
+    for (let id = from; id < to; id++) ranked.push(hints.bpeRankLine(lines[id], id));
+  });
+  if (stats !== undefined) stats.ranked = ranked.length;
+
+  // Join per slice, then concatenate the slice strings: every join is a
+  // bounded primitive pass, and the few slice strings concatenate cheaply
+  // (the host's string model makes per-character += quadratic - avoided).
+  const sliceStrings = [];
+  await eachChunk(ranked.length, LINE_CHUNK, yieldToHost, (from, to) => {
+    sliceStrings.push(ranked.slice(from, to).join(""));
+  });
+  const vocab = sliceStrings.join("");
+  if (stats !== undefined) stats.joined = vocab.length;
+  return vocab;
 }
 
 /**
@@ -237,8 +365,14 @@ module.exports = {
   BASE64_CHUNK,
   GROUP_CHUNK,
   SAMPLE_CHUNK,
+  UTF8_CHUNK,
+  TEXT_CHUNK,
+  LINE_CHUNK,
   hostYield,
   encodeBase64,
   decodeBase64,
+  decodeUtf8,
+  encodeUtf8,
+  bpeVocabAsync,
   prepareAsync,
 };

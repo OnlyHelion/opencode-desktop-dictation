@@ -65,6 +65,34 @@ quit and after the ws-loopback test).
    (e.g. the session timeline), press **F8** — it SHOULD fire. Both outcomes
    land in `evidence.log`.
 
+### P1b — bare Enter/Escape binds (ticket #48's stop/cancel form)
+
+The product stops with a bare `Enter` bind and cancels with a bare `Escape`
+bind (`editable: true`, `hidden: true`, declining the key when no session is
+active). The 2026-12-17 real-host round never saw either fire — consistent
+with the lowercase spellings not parsing (the contract's key tables spell
+special keys capitalized). The probe registers BOTH spellings (`enter`,
+`Enter`, `escape`, `Escape`) as hidden commands at once and answers four
+questions in one run: does each spelling parse, does it fire with the
+composer focused, does it fire unfocused, and what does the host do with a
+declined key.
+
+1. Palette: `Probe47: log effective keybinds` — the four bare binds show
+   `effective="..."` or `null` (null = the bind string did not parse).
+2. Click into the composer, type `abc`, press **Enter**. Which spellings
+   fire lands in `evidence.log` (`[P1b] enter-lower ... fired` /
+   `enter-cap ... fired` — both firing means a case-insensitive parser).
+   Unarmed (the default), the declined key should still reach the composer
+   (the text grows or the line breaks — whatever the host default is).
+3. Press **Escape**: the same two questions.
+4. `Probe47: arm bare-key test (toggle)` (now armed), repeat 2–3: the binds
+   handle the key — the composer must NOT receive it.
+5. Click outside any field (e.g. the session timeline), repeat 2–3: the
+   unfocused firing (plain chords fire unfocused even without `editable`).
+6. Report: which spellings parsed, fired focused, fired unfocused, and
+   declined/handled correctly. The product adopts whichever spelling the
+   evidence picks.
+
 ### P2 — microphone capture (the human-click part)
 
 1. Palette: `Probe47: start mic capture` (slash: `/p47start`). **Watch for a
