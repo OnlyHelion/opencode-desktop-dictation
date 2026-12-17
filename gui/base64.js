@@ -95,7 +95,6 @@ function scanInto(text, from, to, values, offset) {
  */
 function emitInto(values, count, groupFrom, groupTo, out, offset) {
   if (count % 4 !== 0) throw new Error("Invalid base64: bad length");
-  const totalGroups = count / 4;
   let size = offset;
   for (let g = groupFrom; g < groupTo; g++) {
     const i = g * 4;
