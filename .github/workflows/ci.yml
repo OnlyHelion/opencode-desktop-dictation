@@ -20,9 +20,6 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm test
-      - run: npm run bundle
-      - name: dist/ matches the source
-        run: git diff --exit-code -- dist/ || (echo "Run npm run bundle and commit dist/" && exit 1)
 
   # Ticket #38: the provisioning pipeline proven on real Apple Silicon on
   # every push and PR - the plugin's own code path (src/parakeet.ts), not a

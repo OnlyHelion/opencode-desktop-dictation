@@ -21,14 +21,14 @@
     "url": "git+https://github.com/OnlyHelion/opencode-desktop-dictation.git"
   },
   "files": [
-    "dist"
+    "gui"
   ],
   "type": "module",
   "exports": {
-    "./gui-experimental": "./dist/gui-experimental.cjs"
+    "./gui-experimental": "./gui/plugin.toml"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p gui --noEmit",
     "test": "node --test",
     "lint": "oxlint --ignore-pattern dist .",
     "fmt": "oxfmt --check .",
@@ -37,7 +37,7 @@
     "bundle": "vite build"
   },
   "devDependencies": {
-    "@opencode/plugin": "^2.2.5",
+    "@opencode/plugin": "^2.6.1",
     "@types/node": "^24.19.2",
     "effect": "4.0.6",
     "oxfmt": "0.79.0",
